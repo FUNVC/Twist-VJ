@@ -16,6 +16,7 @@
 | `architecture/data-model.md` | データモデル(案) |
 | `architecture/repository.md` | リポジトリ構成 |
 | `architecture/adr/` | 設計判断の記録 |
+| `design/ui-brief.md` | Figma でモックを組むための画面仕様 |
 | `design/` | デザインシステム |
 | `tasks/` | 指示書(`NNN-名前.md`) |
 | `archive/` | 過去の経緯(正ではない) |
