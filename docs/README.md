@@ -13,6 +13,7 @@
 | `product/open-questions.md` | 未決事項 |
 | `architecture/stack.md` | 技術スタック |
 | `architecture/tech-notes.md` | 技術メモ(性能、スレッド、時計) |
+| `architecture/data-model.md` | データモデル(案) |
 | `architecture/repository.md` | リポジトリ構成 |
 | `architecture/adr/` | 設計判断の記録 |
 | `design/` | デザインシステム |
