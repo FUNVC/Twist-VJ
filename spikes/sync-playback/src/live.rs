@@ -1,15 +1,22 @@
 //! 005 B:本番用。標準入力から照合の結果(JSON 1 行ずつ)を読み、MV を出す。当たらないときは汎用素材をループで流す。
 //! 基準時計はシステムの時刻(UNIX 秒)。照合の側が付けた `epoch`(最後のサンプルがマイクに入った時刻)をアンカーの input_time にする。
 //!
+//! 008:UI から操作する制御の口(`--control-port`、docs/architecture/control-protocol.md)と、手動レイヤー(複数)、
+//! ブレンド、確認待ちモード、出力プレビュー(`--preview-port`)。制御の接続がなければ、いままでと同じに動く
+//! (下から「汎用素材」(指定フォルダを順に流す。MV が出ている間は隠れる)、「自動(MV)」の 2 枚)。
+//!
 //! 最優先は「落ちない・黒画面にならない」:壊れた行は読み飛ばし、MV が出せなければ汎用素材に戻し、
 //! 入力が 3 秒来なければ汎用素材に戻して状態を出す。入力が終わっても窓は閉じない。
 
+use crate::comp::{Blend, Comp, Draw, LayerGpu};
+use crate::control::{Control, Preview};
 use crate::data::{Cand, Rec};
-use crate::decoder::{Decoder, Frame};
-use crate::play::{draw_text, Gfx, OV_LINES, OV_SCALE};
+use crate::decoder::Decoder;
+use crate::play::{draw_text, OV_LINES, OV_SCALE};
 use crate::player::{Player, PlayerCfg};
-use crate::sync::Params;
+use crate::sync::{Event, LockKind, Params};
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::PathBuf;
@@ -20,6 +27,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
 pub struct LiveCfg {
@@ -33,6 +41,10 @@ pub struct LiveCfg {
     pub stale_sec: f64,
     /// 照合の側をこのコマンドラインで起動し(cmd.exe /c)、その標準出力を読む。PowerShell のパイプを使わないため
     pub from_cmd: Option<String>,
+    /// 008:制御の口(127.0.0.1)。0 なら空きを選ぶ
+    pub control_port: Option<u16>,
+    /// 008:出力プレビューの口
+    pub preview_port: Option<u16>,
 }
 
 pub fn epoch_now() -> f64 {
@@ -55,6 +67,8 @@ struct Line {
     #[allow(dead_code)]
     t: f64,
     epoch: f64,
+    #[serde(default)]
+    level_db: Option<f64>,
     cands: Vec<LineCand>,
 }
 
@@ -95,66 +109,106 @@ fn spawn_reader(src: Box<dyn std::io::Read + Send>) -> Receiver<Msg> {
     rx
 }
 
-// ------------------------------------------------------------------ 汎用素材
+// ------------------------------------------------------------------ クリップ(手動レイヤーの中身)
 
-struct Generic {
-    files: Vec<PathBuf>,
-    idx: usize,
+/// 1 本の動画を、速度とループの指定で流す。フレームの時刻 pts を、時刻 t0 + pts / speed に出す
+struct Clip {
+    file: PathBuf,
+    looping: bool,
+    speed: f64,
     dec: Option<Decoder>,
+    /// ループ用に先に起動しておく次のデコーダー(頭から)
+    next: Option<Decoder>,
     t0: Option<f64>,
-    cur: Option<Frame>,
-    fails: usize,
-    retry_at: f64,
+    /// 出したフレームの pts
+    cur_pts: Option<f64>,
+    /// 隠れたあと、続きを出すときの位置
+    resume_at: f64,
+    duration: Option<f64>,
+    /// 1 枚も出せなかった
+    failed: bool,
+    /// ループしないクリップの終わり(最後のフレームを出し続けている)
+    ended: bool,
+    spawned: Instant,
+    got_first: bool,
     w: u32,
     h: u32,
     gen: u64,
 }
 
-impl Generic {
-    fn new(dir: Option<&PathBuf>, w: u32, h: u32) -> Generic {
-        let mut files: Vec<PathBuf> = dir.and_then(|d| crate::data::find_videos(d).ok()).map(|m| m.into_values().collect()).unwrap_or_default();
-        files.sort();
-        Generic { files, idx: 0, dec: None, t0: None, cur: None, fails: 0, retry_at: 0.0, w, h, gen: 1_000_000 }
+impl Clip {
+    fn new(file: PathBuf, looping: bool, speed: f64, w: u32, h: u32, gen: u64) -> Clip {
+        Clip {
+            file,
+            looping,
+            speed: if speed.is_finite() { speed.clamp(0.05, 8.0) } else { 1.0 },
+            dec: None,
+            next: None,
+            t0: None,
+            cur_pts: None,
+            resume_at: 0.0,
+            duration: None,
+            failed: false,
+            ended: false,
+            spawned: Instant::now(),
+            got_first: false,
+            w,
+            h,
+            gen,
+        }
     }
 
     fn name(&self) -> String {
-        self.files.get(self.idx).and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "(none)".into())
+        self.file.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
-    /// 戻り値: 出すフレームが変わった
-    fn tick(&mut self, now: f64) -> bool {
-        if self.files.is_empty() {
-            return false;
+    fn spawn(&mut self, pos: f64) -> Result<Decoder, String> {
+        self.gen += 1;
+        if !self.file.is_file() {
+            return Err(format!("ファイルがない: {}", self.file.display()));
+        }
+        Decoder::spawn(&self.file, pos, self.w, self.h, 8, self.gen)
+    }
+
+    /// デコードを止める(隠れている間)。最後の絵はレイヤーに残る
+    fn pause(&mut self) {
+        if self.dec.is_some() || self.next.is_some() {
+            self.resume_at = self.cur_pts.unwrap_or(0.0);
+            self.dec = None;
+            self.next = None;
+            self.t0 = None;
+        }
+    }
+
+    /// 時刻 now に出すフレームを選ぶ。新しい絵があれば f(画素) を呼ぶ
+    fn tick(&mut self, now: f64, f: &mut dyn FnMut(&[u8])) {
+        if self.failed || self.ended {
+            return;
         }
         if self.dec.is_none() {
-            if now < self.retry_at {
-                return false;
-            }
-            self.gen += 1;
-            match Decoder::spawn(&self.files[self.idx], 0.0, self.w, self.h, 8, self.gen) {
+            match self.spawn(self.resume_at) {
                 Ok(d) => {
                     self.dec = Some(d);
                     self.t0 = None;
                 }
                 Err(e) => {
-                    eprintln!("汎用素材: {e}");
-                    self.next(now, true);
-                    return false;
+                    eprintln!("クリップ: {e}");
+                    self.failed = true;
+                    return;
                 }
             }
         }
         let dec = self.dec.as_ref().unwrap();
-        let t0 = self.t0;
-        let (taken, eof_empty, any) = dec.with(|st| {
+        let (t0, speed) = (self.t0, self.speed);
+        let (taken, eof_empty, any, dur) = dec.with(|st| {
             let t0v = match t0 {
                 Some(v) => v,
                 None => match st.q.front() {
-                    Some(f) => now - f.pts,
-                    None => return (None, st.eof, st.first_frame_at.is_some()),
+                    Some(f) => now - f.pts / speed,
+                    None => return (None, st.eof, st.first_frame_at.is_some(), st.duration),
                 },
             };
-            let pos = now - t0v;
-            // pos 以前で最も新しいフレーム
+            let pos = (now - t0v) * speed;
             let mut j = None;
             for (i, f) in st.q.iter().enumerate() {
                 if f.pts <= pos + 0.008 {
@@ -163,26 +217,90 @@ impl Generic {
                     break;
                 }
             }
-            (j.map(|j| (st.take_upto(j), t0v)), st.eof && st.q.is_empty(), st.first_frame_at.is_some())
+            (j.map(|j| (st.take_upto(j), t0v)), st.eof && st.q.is_empty(), st.first_frame_at.is_some(), st.duration)
         });
-        let mut changed = false;
-        if let Some((f, t0v)) = taken {
+        if self.duration.is_none() {
+            self.duration = dur;
+        }
+        if let Some((fr, t0v)) = taken {
             self.t0 = Some(t0v);
-            if let Some(old) = self.cur.replace(f) {
-                dec.recycle(old.data);
+            self.cur_pts = Some(fr.pts);
+            f(&fr.data);
+            if !self.got_first {
+                self.got_first = true;
+                eprintln!("クリップ {}: 起動から最初のフレームまで {:.0} ms", self.name(), self.spawned.elapsed().as_secs_f64() * 1000.0);
             }
-            self.fails = 0;
-            changed = true;
+            dec.recycle(fr.data);
+        }
+        // ループ:終わりの 1.5 秒前に次(頭から)を起動しておく
+        if self.looping && self.next.is_none() {
+            if let (Some(d), Some(p)) = (self.duration, self.cur_pts) {
+                if p > d - 1.5 * self.speed.max(1.0) {
+                    self.next = self.spawn(0.0).ok();
+                }
+            }
         }
         if eof_empty {
-            self.next(now, !any);
+            if !any && !self.got_first {
+                eprintln!("クリップを再生できない: {}", self.file.display());
+                self.failed = true;
+                self.dec = None;
+            } else if !any {
+                // 頭出しした先にフレームがない(終わりの近く)
+                if self.looping {
+                    self.resume_at = 0.0;
+                    self.dec = None;
+                } else {
+                    self.ended = true;
+                    self.dec = None;
+                }
+            } else if self.looping {
+                self.dec = self.next.take();
+                self.t0 = None;
+                self.resume_at = 0.0;
+            } else {
+                self.ended = true;
+                self.dec = None;
+            }
         }
-        changed
     }
 
-    fn next(&mut self, now: f64, failed: bool) {
-        self.dec = None;
-        if failed {
+    fn pos(&self) -> Option<f64> {
+        self.cur_pts
+    }
+}
+
+/// 汎用素材:フォルダの動画を名前順に流す(005 の動き)
+struct Folder {
+    files: Vec<PathBuf>,
+    idx: usize,
+    clip: Option<Clip>,
+    fails: usize,
+    retry_at: f64,
+}
+
+impl Folder {
+    fn new(dir: Option<&PathBuf>) -> Folder {
+        let mut files: Vec<PathBuf> = dir.and_then(|d| crate::data::find_videos(d).ok()).map(|m| m.into_values().collect()).unwrap_or_default();
+        files.sort();
+        Folder { files, idx: 0, clip: None, fails: 0, retry_at: 0.0 }
+    }
+
+    fn name(&self) -> String {
+        self.files.get(self.idx).and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "(none)".into())
+    }
+
+    fn tick(&mut self, now: f64, w: u32, h: u32, f: &mut dyn FnMut(&[u8])) {
+        if self.files.is_empty() || now < self.retry_at {
+            return;
+        }
+        if self.clip.is_none() {
+            // 1 本だけならループ(切れ目なし)
+            self.clip = Some(Clip::new(self.files[self.idx].clone(), self.files.len() == 1, 1.0, w, h, 1_000_000 + self.idx as u64 * 1000));
+        }
+        let c = self.clip.as_mut().unwrap();
+        c.tick(now, f);
+        if c.failed {
             self.fails += 1;
             eprintln!("汎用素材を再生できない: {}", self.name());
             if self.fails >= self.files.len() {
@@ -190,8 +308,54 @@ impl Generic {
                 self.retry_at = now + 5.0;
                 self.fails = 0;
             }
+            self.clip = None;
+            self.idx = (self.idx + 1) % self.files.len();
+        } else if c.ended {
+            self.fails = 0;
+            self.clip = None;
+            self.idx = (self.idx + 1) % self.files.len();
+        } else if c.got_first {
+            self.fails = 0;
         }
-        self.idx = (self.idx + 1) % self.files.len();
+    }
+
+    fn pause(&mut self) {
+        if let Some(c) = &mut self.clip {
+            c.pause();
+        }
+    }
+}
+
+enum Source {
+    Empty,
+    Clip(Clip),
+    Folder(Folder),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Link {
+    Always,
+    WhenNoMatch,
+}
+
+struct Layer {
+    id: String,
+    name: String,
+    auto: bool,
+    opacity: f64,
+    blend: Blend,
+    link: Link,
+    factor: f64,
+    src: Source,
+    /// 起動したばかりで、最初のフレームを待っているクリップ(来るまで前の絵を出し続ける)
+    pending: Option<Clip>,
+    has_frame: bool,
+    gpu: Option<LayerGpu>,
+}
+
+impl Layer {
+    fn manual(id: &str, name: &str, link: Link, src: Source) -> Layer {
+        Layer { id: id.into(), name: name.into(), auto: false, opacity: 1.0, blend: Blend::Normal, link, factor: 1.0, src, pending: None, has_frame: false, gpu: None }
     }
 }
 
@@ -204,8 +368,8 @@ struct App {
     rx: Receiver<Msg>,
     song_ids: HashMap<String, i64>,
     song_names: HashMap<i64, String>,
-    generic: Generic,
-    gfx: Option<Gfx>,
+    layers: Vec<Layer>,
+    comp: Option<Comp>,
     w: u32,
     h: u32,
     ov: Vec<u8>,
@@ -213,6 +377,8 @@ struct App {
     nudge_ms: f64,
     wall0: Instant,
     last_line: Option<Instant>,
+    last_level: Option<f64>,
+    last_cands: Vec<Cand>,
     lines: u64,
     bad: u64,
     eof: bool,
@@ -224,15 +390,36 @@ struct App {
     err: Option<String>,
     frames: u64,
     proc_ms_max: f64,
+    proc_ms_sum: f64,
     /// 描画したフレームの内訳:MV / 汎用素材 / 混ざっている / 黒(汎用素材の絵もない)
     n_mv: u64,
     n_gen: u64,
     n_mix: u64,
     n_black: u64,
+    // 008
+    control: Option<Control>,
+    preview: Option<Preview>,
+    monitors: Vec<MonitorHandle>,
+    last_state: Option<Instant>,
+    last_preview: Option<Instant>,
+    fps: f64,
+    last_frame_at: Option<Instant>,
+    /// ロックした時刻(曲が変わったとき)、最後に位置を直した時刻
+    lock_at: Option<f64>,
+    refined_at: Option<f64>,
+    confirm_mode: bool,
+    /// 確認待ちモードで確定した曲
+    approved: Option<i64>,
+    clip_gen: u64,
+    quit: bool,
 }
 
 fn ascii(s: &str, n: usize) -> String {
     s.chars().map(|c| if c.is_ascii() && !c.is_control() { c } else { '?' }).take(n).collect()
+}
+
+fn path_str(p: &std::path::Path) -> String {
+    p.to_string_lossy().into_owned()
 }
 
 impl App {
@@ -242,6 +429,7 @@ impl App {
                 Msg::Line(l) => {
                     self.lines += 1;
                     self.last_line = Some(Instant::now());
+                    self.last_level = l.level_db.filter(|v| v.is_finite());
                     let mut cands = Vec::new();
                     for c in l.cands {
                         let key = match &c.song {
@@ -253,12 +441,16 @@ impl App {
                         let id = *self.song_ids.entry(key).or_insert(next);
                         if id == next {
                             let path = PathBuf::from(&c.file);
-                            let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                            let name = match &c.song {
+                                serde_json::Value::String(s) if !s.is_empty() => s.clone(),
+                                _ => path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                            };
                             self.song_names.insert(id, name);
                             self.player.add_song(id, path);
                         }
                         cands.push(Cand { song: id, pos: c.pos, speed: c.speed, conf: c.conf });
                     }
+                    self.last_cands = cands.clone();
                     // 時刻が戻る・未来の行は、届いた時刻に寄せる(先の時刻のまま貯めると読まれないため)
                     let last = self.recs.last().map(|r| r.t).unwrap_or(f64::MIN);
                     let t = l.epoch.min(now).max(last);
@@ -279,6 +471,31 @@ impl App {
             let cut = 100_000;
             self.player.sync.shift_recs(cut);
             self.recs.drain(..cut);
+        }
+    }
+
+    fn set_fullscreen(&mut self, display: Option<usize>, fullscreen: bool) {
+        let Some(c) = &self.comp else { return };
+        let mon = match display {
+            Some(i) => match self.monitors.get(i) {
+                Some(m) => Some(m.clone()),
+                None => {
+                    self.error(format!("ディスプレイ {i} がない"));
+                    return;
+                }
+            },
+            None => c.window.current_monitor(),
+        };
+        if fullscreen {
+            c.window.set_fullscreen(Some(Fullscreen::Borderless(mon)));
+            c.window.set_cursor_visible(false);
+        } else {
+            c.window.set_fullscreen(None);
+            if let Some(m) = mon {
+                let p = m.position();
+                c.window.set_outer_position(winit::dpi::PhysicalPosition::new(p.x + 40, p.y + 40));
+            }
+            c.window.set_cursor_visible(true);
         }
     }
 
@@ -314,9 +531,9 @@ impl App {
                 "3" => self.player.sync.set_interval(Some(30.0), now),
                 "h" | "H" | "s" | "S" => self.cfg.show_status = !self.cfg.show_status,
                 "f" | "F" => {
-                    if let Some(g) = &self.gfx {
-                        let fs = if g.window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(g.window.current_monitor())) };
-                        g.window.set_fullscreen(fs);
+                    if let Some(g) = &self.comp {
+                        let fs = g.window.fullscreen().is_none();
+                        self.set_fullscreen(None, fs);
                     }
                 }
                 _ => {}
@@ -332,6 +549,176 @@ impl App {
         self.player.release(now, true);
     }
 
+    fn error(&mut self, m: String) {
+        eprintln!("制御: {m}");
+        if let Some(c) = &self.control {
+            c.send(json!({"type": "error", "message": m}).to_string());
+        }
+    }
+
+    fn layer_idx(&self, id: &str) -> Option<usize> {
+        self.layers.iter().position(|l| l.id == id)
+    }
+
+    /// UI からのコマンド
+    fn command(&mut self, v: Value, now: f64) {
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|x| x.to_string());
+        let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
+        let cmd = s("cmd").unwrap_or_default();
+        // レイヤーを指すコマンドは先に探す
+        let li = s("layer").and_then(|id| self.layer_idx(&id));
+        let need_layer = |me: &mut App| -> Option<usize> {
+            if li.is_none() {
+                me.error(format!("{cmd}: レイヤーがない: {}", s("layer").unwrap_or_default()));
+            }
+            li
+        };
+        match cmd.as_str() {
+            "nudge" => {
+                if v.get("reset").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    self.nudge_ms = 0.0;
+                } else if let Some(ms) = f("ms") {
+                    self.nudge_ms += ms;
+                }
+            }
+            "set_latency" => {
+                if let Some(ms) = f("ms") {
+                    self.cfg.latency_ms = ms;
+                }
+            }
+            "release" => self.drop_mv(now),
+            "relock" => {
+                self.player.sync.request_relock();
+                self.msg = "relock requested".into();
+            }
+            "set_reanalysis" => {
+                if let Some(sec) = f("sec") {
+                    self.player.sync.set_interval(if sec > 0.0 { Some(sec) } else { None }, now);
+                }
+            }
+            "set_output" => {
+                let d = v.get("display").and_then(|x| x.as_u64()).map(|x| x as usize);
+                let fs = v.get("fullscreen").and_then(|x| x.as_bool()).unwrap_or(true);
+                self.set_fullscreen(d, fs);
+            }
+            "quit" => self.quit = true,
+            "set_opacity" => {
+                if let (Some(i), Some(x)) = (need_layer(self), f("value")) {
+                    self.layers[i].opacity = x.clamp(0.0, 1.0);
+                }
+            }
+            "trigger_clip" => {
+                let Some(i) = need_layer(self) else { return };
+                if self.layers[i].auto {
+                    return self.error("trigger_clip: auto レイヤーには起動できない".into());
+                }
+                let Some(file) = s("file") else { return self.error("trigger_clip: file がない".into()) };
+                let looping = v.get("loop").and_then(|x| x.as_bool()).unwrap_or(true);
+                let speed = f("speed").unwrap_or(1.0);
+                let path = PathBuf::from(&file);
+                if !path.is_file() {
+                    return self.error(format!("trigger_clip: ファイルがない: {file}"));
+                }
+                self.clip_gen += 10_000;
+                let mut c = Clip::new(path, looping, speed, self.w, self.h, self.clip_gen);
+                // 隠れていても最初のフレームまでは用意する(押した瞬間に出せるように)
+                match c.spawn(0.0) {
+                    Ok(d) => c.dec = Some(d),
+                    Err(e) => return self.error(format!("trigger_clip: {e}")),
+                }
+                self.layers[i].pending = Some(c);
+            }
+            "stop_layer" => {
+                let Some(i) = need_layer(self) else { return };
+                if self.layers[i].auto {
+                    return self.error("stop_layer: auto は空にできない(release を使う)".into());
+                }
+                let l = &mut self.layers[i];
+                l.src = Source::Empty;
+                l.pending = None;
+                l.has_frame = false;
+            }
+            "set_link" => {
+                let Some(i) = need_layer(self) else { return };
+                let link = match s("link").as_deref() {
+                    Some("always") => Link::Always,
+                    Some("when_no_match") => Link::WhenNoMatch,
+                    o => return self.error(format!("set_link: 知らない値: {o:?}")),
+                };
+                if !self.layers[i].auto {
+                    self.layers[i].link = link;
+                }
+            }
+            "add_layer" => {
+                let Some(id) = s("id").filter(|x| !x.is_empty()) else { return self.error("add_layer: id がない".into()) };
+                if self.layer_idx(&id).is_some() {
+                    return self.error(format!("add_layer: 同じ id がある: {id}"));
+                }
+                if self.layers.len() >= 16 {
+                    return self.error("add_layer: レイヤーは 16 枚まで".into());
+                }
+                let name = s("name").unwrap_or_else(|| id.clone());
+                let idx = v.get("index").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(self.layers.len()).min(self.layers.len());
+                self.layers.insert(idx, Layer::manual(&id, &name, Link::Always, Source::Empty));
+            }
+            "remove_layer" => {
+                let Some(i) = need_layer(self) else { return };
+                if self.layers[i].auto {
+                    return self.error("remove_layer: auto は消せない".into());
+                }
+                self.layers.remove(i);
+            }
+            "move_layer" => {
+                let Some(i) = need_layer(self) else { return };
+                let Some(to) = v.get("index").and_then(|x| x.as_u64()) else { return };
+                let l = self.layers.remove(i);
+                let to = (to as usize).min(self.layers.len());
+                self.layers.insert(to, l);
+            }
+            "set_blend" => {
+                let Some(i) = need_layer(self) else { return };
+                match s("mode").as_deref().and_then(Blend::parse) {
+                    Some(b) => self.layers[i].blend = b,
+                    None => self.error(format!("set_blend: 知らないモード: {:?}", s("mode"))),
+                }
+            }
+            "set_mode" => match s("mode").as_deref() {
+                Some("auto") => self.confirm_mode = false,
+                Some("confirm") => {
+                    self.confirm_mode = true;
+                    // いま出ている曲はそのまま(確定済みとする)
+                    self.approved = self.player.sync.locked.as_ref().map(|l| l.song);
+                }
+                o => self.error(format!("set_mode: 知らない値: {o:?}")),
+            },
+            "confirm" => {
+                if let Some(l) = &self.player.sync.locked {
+                    self.approved = Some(l.song);
+                }
+            }
+            "reject" => {
+                if self.pending_song().is_some() {
+                    self.player.release(now, true);
+                }
+            }
+            "" => self.error("cmd がない".into()),
+            o => eprintln!("制御: 知らないコマンドを無視した: {o}"),
+        }
+    }
+
+    /// 確認待ちの曲(確認待ちモードでロックしたが、まだ確定していない)
+    fn pending_song(&self) -> Option<i64> {
+        if !self.confirm_mode {
+            return None;
+        }
+        let s = self.player.sync.locked.as_ref()?.song;
+        if self.approved == Some(s) {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
     fn frame(&mut self, el: &ActiveEventLoop) {
         if let Some(x) = self.cfg.exit_after {
             if self.wall0.elapsed().as_secs_f64() >= x {
@@ -340,10 +727,30 @@ impl App {
             }
         }
         let t_start = Instant::now();
+        if let Some(t) = self.last_frame_at {
+            let dt = t.elapsed().as_secs_f64();
+            if dt > 0.0 {
+                self.fps = if self.fps <= 0.0 { 1.0 / dt } else { 0.95 * self.fps + 0.05 / dt };
+            }
+        }
+        self.last_frame_at = Some(t_start);
         let now = epoch_now();
         let dt = (now - self.last_now).clamp(0.0, 0.2);
         self.last_now = now;
         self.ingest(now);
+
+        // UI からのコマンド
+        let cmds: Vec<Value> = match &self.control {
+            Some(c) => c.rx.try_iter().collect(),
+            None => Vec::new(),
+        };
+        for v in cmds {
+            self.command(v, now);
+        }
+        if self.quit {
+            el.exit();
+            return;
+        }
 
         // 照合が止まった:汎用素材に戻す
         let age = self.last_line.map(|t| t.elapsed().as_secs_f64()).unwrap_or(f64::INFINITY);
@@ -356,37 +763,134 @@ impl App {
 
         let offset = (self.cfg.latency_ms + self.nudge_ms) / 1000.0;
         let out = self.player.tick(now, offset, &self.recs);
+        for e in std::mem::take(&mut self.player.fresh) {
+            match e {
+                Event::Lock { song, kind, .. } => {
+                    if kind != LockKind::Reposition {
+                        self.lock_at = Some(now);
+                        self.refined_at = None;
+                        if self.approved != Some(song) && !self.confirm_mode {
+                            self.approved = None;
+                        }
+                    } else {
+                        self.refined_at = Some(now);
+                    }
+                }
+                Event::Corrected(_) => self.refined_at = Some(now),
+                _ => {}
+            }
+        }
         if out.failed {
             if let Some(l) = &self.player.sync.locked {
                 let name = self.song_names.get(&l.song).cloned().unwrap_or_default();
                 self.msg = format!("MV failed: {}", ascii(&name, 50));
                 eprintln!("MV を出せない(ファイルがない・読めない): {name}。別の曲が当たるまで汎用素材");
+                self.error(format!("MV を出せない: {name}"));
             }
             self.player.release(now, true);
         }
-        let gfx = self.gfx.as_mut().unwrap();
+        let comp = self.comp.as_ref().unwrap();
         let shown = self.player.shown().is_some();
+        let auto_i = self.layers.iter().position(|l| l.auto).unwrap();
+        if self.layers[auto_i].gpu.is_none() {
+            self.layers[auto_i].gpu = Some(comp.new_layer());
+        }
         if out.changed {
-            if let Some((f, _)) = self.player.shown() {
-                gfx.upload(&gfx.vtex, &f.data, self.w, self.h);
+            if let (Some((f, _)), Some(g)) = (self.player.shown(), &self.layers[auto_i].gpu) {
+                comp.upload_layer(g, &f.data);
             }
         }
-        // MV の混ぜ具合:絵があって、尺が終わっていないときだけ。急に変えない
-        let target = if shown && !out.past_end && !out.failed { out.fade } else { 0.0 };
+        // MV の混ぜ具合:絵があって、尺が終わっていないときだけ。確認待ちの間は出さない。急に変えない
+        let pending = self.pending_song();
+        let target = if shown && !out.past_end && !out.failed && pending.is_none() { out.fade } else { 0.0 };
         let rate = dt / self.player.cfg.fade_sec.max(0.05);
         self.alpha = if target > self.alpha { (self.alpha + rate).min(target) } else { (self.alpha - rate).max(target) };
+        self.layers[auto_i].factor = self.alpha;
+        self.layers[auto_i].has_frame = shown;
 
-        if self.generic.tick(now) {
-            if let Some(f) = &self.generic.cur {
-                gfx.upload(&gfx.gtex, &f.data, self.w, self.h);
+        // 手動レイヤー
+        let mv_full = self.alpha >= 0.999;
+        let (w, h) = (self.w, self.h);
+        let mut errs: Vec<String> = Vec::new();
+        for l in self.layers.iter_mut().filter(|l| !l.auto) {
+            // 連動:MV が出きったら隠す(フェードで)。MV が下がり始めたらすぐ戻す(最後の絵から)
+            match l.link {
+                Link::Always => l.factor = 1.0,
+                Link::WhenNoMatch => {
+                    l.factor = if mv_full { (l.factor - rate).max(0.0) } else { 1.0 };
+                }
             }
+            if l.gpu.is_none() {
+                l.gpu = Some(comp.new_layer());
+            }
+            let g = l.gpu.as_ref().unwrap();
+            let mut up = |d: &[u8]| comp.upload_layer(g, d);
+            // 起動したクリップ:最初のフレームが来たら差し替える
+            if let Some(p) = &mut l.pending {
+                let mut got = false;
+                p.tick(now, &mut |d: &[u8]| {
+                    up(d);
+                    got = true;
+                });
+                if got {
+                    l.src = Source::Clip(l.pending.take().unwrap());
+                    l.has_frame = true;
+                } else if p.failed {
+                    errs.push(format!("クリップを起動できない: {}", p.file.display()));
+                    l.pending = None;
+                }
+                if got {
+                    continue;
+                }
+            }
+            let visible = l.opacity * l.factor > 0.001;
+            match &mut l.src {
+                Source::Empty => {}
+                Source::Clip(c) => {
+                    if visible {
+                        let mut got = false;
+                        c.tick(now, &mut |d: &[u8]| {
+                            up(d);
+                            got = true;
+                        });
+                        l.has_frame |= got;
+                    } else {
+                        c.pause();
+                    }
+                    // ループしないクリップが終わった・再生できなくなった:レイヤーを空にする
+                    if c.ended || c.failed {
+                        l.src = Source::Empty;
+                        l.has_frame = false;
+                    }
+                }
+                Source::Folder(fo) => {
+                    if visible {
+                        let mut got = false;
+                        fo.tick(now, w, h, &mut |d: &[u8]| {
+                            up(d);
+                            got = true;
+                        });
+                        l.has_frame |= got;
+                    } else {
+                        fo.pause();
+                    }
+                }
+            }
+        }
+
+        for e in errs {
+            self.error(e);
         }
 
         // 文字
         let mut lines: Vec<String> = Vec::new();
         if self.cfg.show_status {
             let state = match &self.player.sync.locked {
-                Some(l) => format!("LOCK {}", ascii(self.song_names.get(&l.song).map(|s| s.as_str()).unwrap_or(""), 48)),
+                Some(l) => format!(
+                    "{} {}",
+                    if pending.is_some() { "PENDING" } else { "LOCK" },
+                    ascii(self.song_names.get(&l.song).map(|s| s.as_str()).unwrap_or(""), 48)
+                ),
                 None => "GENERIC".into(),
             };
             let m = self.player.sync.mapping;
@@ -413,7 +917,23 @@ impl App {
                 Some(s) => format!("{s:.0}s"),
             };
             lines.push(format!("nudge {:+.0}ms  latency {:+.0}ms  reanalysis {iv}", self.nudge_ms, self.cfg.latency_ms));
-            lines.push(format!("generic {}  ({} files)", ascii(&self.generic.name(), 50), self.generic.files.len()));
+            let ctl = match &self.control {
+                Some(c) => format!("control :{} {}", c.port, if c.connected() { "connected" } else { "waiting" }),
+                None => "control off".into(),
+            };
+            let lay: Vec<String> = self
+                .layers
+                .iter()
+                .map(|l| {
+                    let f = match &l.src {
+                        Source::Clip(c) => c.name(),
+                        Source::Folder(fo) => fo.name(),
+                        Source::Empty => if l.auto { "MV".into() } else { "-".into() },
+                    };
+                    format!("{}:{}({:.1})", ascii(&l.id, 10), ascii(&f, 16), l.opacity * l.factor)
+                })
+                .collect();
+            lines.push(format!("{ctl}  layers {}", lay.join(" ")));
             lines.push(self.msg.clone());
             lines.push("<- -> nudge  up/down latency  D drop MV  R relock  1/2/3 reanalysis  H status  F fullscreen  Esc x2 quit".into());
         } else if stale || self.eof {
@@ -422,18 +942,43 @@ impl App {
             lines.push(self.msg.clone());
         }
         let show_ov = !lines.is_empty();
+        let comp = self.comp.as_mut().unwrap();
         if show_ov {
-            draw_text(&mut self.ov, self.w, gfx.ov_h, &lines);
-            gfx.upload(&gfx.otex, &self.ov, self.w, gfx.ov_h);
+            draw_text(&mut self.ov, self.w, comp.ov_h, &lines);
+            comp.upload_overlay(&self.ov);
         }
-        let ov_frac = gfx.ov_h as f32 / self.h as f32;
-        self.proc_ms_max = self.proc_ms_max.max(t_start.elapsed().as_secs_f64() * 1000.0);
-        gfx.render(self.alpha as f32, ov_frac, show_ov);
+
+        // 重ねる(重ね順 = 並び。先頭が一番下)
+        let mut draws = Vec::new();
+        let mut gen_visible = false;
+        for l in &self.layers {
+            let a = l.opacity * l.factor;
+            if a > 0.001 && l.has_frame {
+                if let Some(g) = &l.gpu {
+                    draws.push(Draw { gpu: g, alpha: a as f32, blend: l.blend });
+                    if !l.auto {
+                        gen_visible = true;
+                    }
+                }
+            }
+        }
+        let want_prev = self.preview.as_ref().map(|p| p.connected()).unwrap_or(false)
+            && self.last_preview.map(|t| t.elapsed().as_secs_f64() >= 0.1).unwrap_or(true);
+        if want_prev {
+            self.last_preview = Some(Instant::now());
+        }
+        let proc = t_start.elapsed().as_secs_f64() * 1000.0;
+        self.proc_ms_max = self.proc_ms_max.max(proc);
+        self.proc_ms_sum += proc;
+        comp.render(&draws, show_ov, want_prev);
+        if let (Some(px), Some(p)) = (comp.take_preview(), &self.preview) {
+            p.publish(crate::comp::PREVIEW_W, comp.prev_h, &px);
+        }
         self.frames += 1;
         if self.alpha >= 0.999 {
             self.n_mv += 1;
         } else if self.alpha <= 0.001 {
-            if self.generic.cur.is_some() {
+            if gen_visible {
                 self.n_gen += 1;
             } else {
                 self.n_black += 1;
@@ -441,12 +986,111 @@ impl App {
         } else {
             self.n_mix += 1;
         }
+
+        // 状態を 1 秒に 10 回
+        if self.control.is_some() && self.last_state.map(|t| t.elapsed().as_secs_f64() >= 0.1).unwrap_or(true) {
+            self.last_state = Some(Instant::now());
+            let st = self.state_json(now, &out, age).to_string();
+            self.control.as_ref().unwrap().publish(st);
+        }
+    }
+
+    fn state_json(&self, now: f64, out: &crate::player::TickOut, age: f64) -> Value {
+        let sync = &self.player.sync;
+        let pending = self.pending_song();
+        let iv = sync.p.interval;
+        let (state, song) = match &sync.locked {
+            Some(l) => (if pending.is_some() { "pending" } else { "locked" }, Some(l.song)),
+            None if self.alpha > 0.001 => ("releasing", None),
+            None if sync.checking().is_some() => ("checking", None),
+            None => ("listening", None),
+        };
+        let m = sync.mapping;
+        let file = song.and_then(|s| self.player.song_path(s)).map(|p| path_str(p));
+        let duration = song.and_then(|_| self.player.mv_duration());
+        let conf = song.and_then(|s| self.last_cands.iter().find(|c| c.song == s).map(|c| c.conf));
+        let next_refine = sync.locked.as_ref().and_then(|l| l.next_reanalysis).map(|t| (t - now).max(0.0));
+        let mut mt = json!({
+            "state": state,
+            "song": song.and_then(|s| self.song_names.get(&s).cloned()),
+            "file": file,
+            "pos": song.and(out.target),
+            "duration": duration,
+            "speed": song.and(m.map(|m| m.speed(now))),
+            "conf": conf,
+            "locked_for": song.and(self.lock_at.map(|t| now - t)),
+            "refined_ago": song.and(self.refined_at.map(|t| now - t)),
+            "next_refine_in": next_refine,
+            "correcting": song.is_some() && m.map(|m| m.absorbing(now)).unwrap_or(false),
+            "nudge_ms": self.nudge_ms,
+            "latency_ms": self.cfg.latency_ms,
+            "reanalysis_sec": iv.unwrap_or(0.0),
+            "mode": if self.confirm_mode { "confirm" } else { "auto" },
+        });
+        // 確かめている途中の曲(約束にない追加の項目。知らない項目は無視される)
+        if let Some((s, n)) = sync.checking() {
+            mt["checking"] = json!({"song": self.song_names.get(&s), "count": n, "need": sync.p.persist_n});
+        }
+        let (ow, oh, disp, fs) = match &self.comp {
+            Some(c) => {
+                let sz = c.window.inner_size();
+                let cur = c.window.current_monitor();
+                let disp = cur.and_then(|cm| self.monitors.iter().position(|m| *m == cm));
+                (sz.width, sz.height, disp, c.window.fullscreen().is_some())
+            }
+            None => (0, 0, None, false),
+        };
+        let layers: Vec<Value> = self
+            .layers
+            .iter()
+            .map(|l| {
+                let (file, pos, dur) = if l.auto {
+                    (if self.alpha > 0.001 || song.is_some() { self.player.cur_song.and_then(|s| self.player.song_path(s)).map(|p| path_str(p)) } else { None }, out.target, self.player.mv_duration())
+                } else {
+                    match &l.src {
+                        Source::Empty => (None, None, None),
+                        Source::Clip(c) => (Some(path_str(&c.file)), c.pos(), c.duration),
+                        Source::Folder(fo) => match &fo.clip {
+                            Some(c) => (Some(path_str(&c.file)), c.pos(), c.duration),
+                            None => (fo.files.get(fo.idx).map(|p| path_str(p)), None, None),
+                        },
+                    }
+                };
+                let (pos, dur) = if file.is_some() { (pos, dur) } else { (None, None) };
+                let mut v = json!({
+                    "id": l.id, "kind": if l.auto { "auto" } else { "manual" }, "name": l.name,
+                    "opacity": l.opacity, "blend": l.blend.name(),
+                    "link": if l.auto || l.link == Link::Always { "always" } else { "when_no_match" },
+                    "link_factor": l.factor, "file": file, "pos": pos, "duration": dur,
+                });
+                if let Source::Clip(c) = &l.src {
+                    v["loop"] = json!(c.looping);
+                    v["speed"] = json!(c.speed);
+                }
+                if let Some(p) = &l.pending {
+                    v["starting"] = json!(path_str(&p.file));
+                }
+                v
+            })
+            .collect();
+        json!({
+            "type": "state",
+            "time": now,
+            "match": mt,
+            "matcher": {
+                "alive": !self.eof && self.last_line.is_some() && age <= self.cfg.stale_sec,
+                "line_age": if age.is_finite() { Some(age) } else { None },
+                "level_db": if age <= self.cfg.stale_sec { self.last_level } else { None },
+            },
+            "output": {"display": disp, "fullscreen": fs, "width": ow, "height": oh, "fps": self.fps},
+            "layers": layers,
+        })
     }
 }
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.gfx.is_some() {
+        if self.comp.is_some() {
             return;
         }
         let monitors: Vec<_> = el.available_monitors().collect();
@@ -458,6 +1102,15 @@ impl ApplicationHandler for App {
             el.exit();
             return;
         }
+        if let Some(c) = &self.control {
+            let d: Vec<Value> = monitors
+                .iter()
+                .enumerate()
+                .map(|(i, m)| json!({"index": i, "name": m.name().unwrap_or_default(), "width": m.size().width, "height": m.size().height}))
+                .collect();
+            c.set_hello(json!({"type": "hello", "protocol": 1, "displays": d}).to_string());
+        }
+        self.monitors = monitors.clone();
         let mut attrs = Window::default_attributes()
             .with_title("sync-playback live")
             .with_inner_size(winit::dpi::LogicalSize::new(self.w as f64 / 1.5, self.h as f64 / 1.5));
@@ -482,8 +1135,9 @@ impl ApplicationHandler for App {
         if !self.cfg.window {
             window.set_cursor_visible(false);
         }
-        match Gfx::new(window, self.w, self.h) {
-            Ok(g) => self.gfx = Some(g),
+        let ov_h = OV_LINES * (8 * OV_SCALE + 4) + 8;
+        match Comp::new(window, self.w, self.h, ov_h) {
+            Ok(g) => self.comp = Some(g),
             Err(e) => {
                 self.err = Some(e);
                 el.exit();
@@ -498,7 +1152,7 @@ impl ApplicationHandler for App {
         match ev {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(s) => {
-                if let Some(g) = self.gfx.as_mut() {
+                if let Some(g) = self.comp.as_mut() {
                     g.resize(s.width, s.height);
                 }
             }
@@ -509,7 +1163,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if self.gfx.is_some() {
+                if self.comp.is_some() {
                     self.frame(el);
                 }
             }
@@ -518,7 +1172,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        if let Some(g) = &self.gfx {
+        if let Some(g) = &self.comp {
             g.window.request_redraw();
         }
     }
@@ -527,14 +1181,34 @@ impl ApplicationHandler for App {
 pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), String> {
     pcfg.blocking = false;
     let (w, h) = (pcfg.w, pcfg.h);
-    let generic = Generic::new(cfg.generic_dir.as_ref(), w, h);
+    let folder = Folder::new(cfg.generic_dir.as_ref());
     match &cfg.generic_dir {
-        Some(d) => eprintln!("汎用素材: {} 本({})", generic.files.len(), d.display()),
+        Some(d) => eprintln!("汎用素材: {} 本({})", folder.files.len(), d.display()),
         None => eprintln!("汎用素材のフォルダの指定なし(当たらないときは黒)"),
     }
-    if cfg.generic_dir.is_some() && generic.files.is_empty() {
+    if cfg.generic_dir.is_some() && folder.files.is_empty() {
         eprintln!("汎用素材のフォルダに動画がない(当たらないときは黒)");
     }
+    let control = match (cfg.control_port, cfg.list_displays) {
+        (Some(p), false) => match Control::start(p) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("{e}(制御なしで続ける)");
+                None
+            }
+        },
+        _ => None,
+    };
+    let preview = match (cfg.preview_port, cfg.list_displays) {
+        (Some(p), false) => match Preview::start(p) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("{e}(プレビューなしで続ける)");
+                None
+            }
+        },
+        _ => None,
+    };
     let player = Player::with_paths(HashMap::new(), params, pcfg);
     let el = EventLoop::new().map_err(|e| format!("event loop: {e}"))?;
     el.set_control_flow(ControlFlow::Poll);
@@ -548,6 +1222,9 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
         {
             use std::os::windows::process::CommandExt;
             c.arg("/c").raw_arg(cmdline);
+            // UI から起動されたとき、照合の側の黒い窓を出さない
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
         }
         #[cfg(not(windows))]
         c.arg("/c").arg(cmdline);
@@ -565,6 +1242,9 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
     } else {
         spawn_reader(Box::new(std::io::stdin()))
     };
+    let mut generic = Layer::manual("generic", "汎用素材", Link::WhenNoMatch, Source::Folder(folder));
+    generic.factor = 1.0;
+    let auto = Layer { id: "auto".into(), name: "自動(MV)".into(), auto: true, opacity: 1.0, blend: Blend::Normal, link: Link::Always, factor: 0.0, src: Source::Empty, pending: None, has_frame: false, gpu: None };
     let mut app = App {
         cfg,
         player,
@@ -572,8 +1252,8 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
         rx,
         song_ids: HashMap::new(),
         song_names: HashMap::new(),
-        generic,
-        gfx: None,
+        layers: vec![generic, auto],
+        comp: None,
         w,
         h,
         ov: vec![0u8; (w * (OV_LINES * (8 * OV_SCALE + 4) + 8) * 4) as usize],
@@ -581,6 +1261,8 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
         nudge_ms: 0.0,
         wall0: Instant::now(),
         last_line: None,
+        last_level: None,
+        last_cands: Vec::new(),
         lines: 0,
         bad: 0,
         eof: false,
@@ -592,15 +1274,36 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
         err: None,
         frames: 0,
         proc_ms_max: 0.0,
+        proc_ms_sum: 0.0,
         n_mv: 0,
         n_gen: 0,
         n_mix: 0,
         n_black: 0,
+        control,
+        preview,
+        monitors: Vec::new(),
+        last_state: None,
+        last_preview: None,
+        fps: 0.0,
+        last_frame_at: None,
+        lock_at: None,
+        refined_at: None,
+        confirm_mode: false,
+        approved: None,
+        clip_gen: 0,
+        quit: false,
     };
     let r = el.run_app(&mut app).map_err(|e| format!("event loop: {e}"));
     if let Some(mut c) = child {
-        // cmd.exe の子(python など)も止める
-        let _ = std::process::Command::new("taskkill").args(["/PID", &c.id().to_string(), "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        // cmd.exe の子(照合の側)も止める
+        let mut k = std::process::Command::new("taskkill");
+        k.args(["/PID", &c.id().to_string(), "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            k.creation_flags(0x0800_0000);
+        }
+        let _ = k.status();
         let _ = c.kill();
     }
     r?;
@@ -609,8 +1312,15 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
     }
     let locks = app.player.events.iter().filter(|e| matches!(e, crate::sync::Event::Lock { .. })).count();
     println!(
-        "== live のまとめ: 描画 {} フレーム、処理の最大 {:.1} ms、入力 {} 行(壊れた行 {})、ロック {} 回、最後の遅延補正 {:+.0} ms・ナッジ {:+.0} ms",
-        app.frames, app.proc_ms_max, app.lines, app.bad, locks, app.cfg.latency_ms, app.nudge_ms
+        "== live のまとめ: 描画 {} フレーム、処理の平均 {:.2} ms・最大 {:.1} ms、入力 {} 行(壊れた行 {})、ロック {} 回、最後の遅延補正 {:+.0} ms・ナッジ {:+.0} ms",
+        app.frames,
+        app.proc_ms_sum / app.frames.max(1) as f64,
+        app.proc_ms_max,
+        app.lines,
+        app.bad,
+        locks,
+        app.cfg.latency_ms,
+        app.nudge_ms
     );
     println!("   フレームの内訳: MV {}、汎用素材 {}、切り替え中 {}、黒 {}", app.n_mv, app.n_gen, app.n_mix, app.n_black);
     Ok(())

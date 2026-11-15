@@ -27,6 +27,8 @@ pub struct State {
     pub eof: bool,
     closed: bool,
     pub first_frame_at: Option<Instant>,
+    /// ffmpeg が標準エラーに書いた尺(秒)。わからなければ None
+    pub duration: Option<f64>,
     child: Option<Child>,
 }
 
@@ -111,7 +113,8 @@ impl Decoder {
                 st.child = Some(child);
             }
             let (tx, rx) = mpsc::channel::<f64>();
-            // 標準エラー: showinfo の pts_time を順に送る
+            // 標準エラー: showinfo の pts_time を順に送る。尺(Duration:)も読む
+            let sh3 = sh2.clone();
             thread::spawn(move || {
                 let mut rd = BufReader::new(stderr);
                 let mut line = Vec::new();
@@ -123,6 +126,16 @@ impl Decoder {
                     }
                     let s = String::from_utf8_lossy(&line);
                     for part in s.split('\r') {
+                        if let Some(i) = part.find("Duration: ") {
+                            let d: Vec<f64> = part[i + 10..].split(',').next().unwrap_or("").trim().split(':').filter_map(|x| x.parse::<f64>().ok()).collect();
+                            if d.len() == 3 {
+                                let mut st = sh3.m.lock().unwrap();
+                                if st.duration.is_none() {
+                                    st.duration = Some(d[0] * 3600.0 + d[1] * 60.0 + d[2]);
+                                }
+                            }
+                            continue;
+                        }
                         if !part.contains("showinfo") {
                             continue;
                         }

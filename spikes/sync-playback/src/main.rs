@@ -1,6 +1,8 @@
 //! 検証 003: 同期再生。照合の結果(001 の Python が出した JSONL)を時刻どおりに届いたものとして読み、
 //! ADR 0001 のアンカーで MV を再生する。使い方は README.md。
 
+mod comp;
+mod control;
 mod data;
 mod live;
 mod decoder;
@@ -19,6 +21,9 @@ const USAGE: &str = "\
   sync-playback play  <作業フォルダ> <MVフォルダ> --mode A --cond clean [オプション]
   sync-playback bench-seek <MVフォルダ> [--n 5]       (頭出しの速さ。音は出ない)
   sync-playback live [汎用素材フォルダ] [オプション]    (本番用。標準入力から照合の結果を読む。005)
+  sync-playback ctl <ポート> [台本ファイル] [--for 10] [--every 1] [--preview <ポート>]
+                                                     (008 の確認用:制御の口に接続して hello と state を表示し、台本のコマンドを送る。
+                                                      台本は 1 行に「秒 JSON」。state は --every 秒ごとに 1 つ表示)
   sync-playback feed <作業フォルダ> <MVフォルダ> --mode A --cond clean [--inject-errors]
                                                      (results/*.jsonl を live の入力の形にして実時間で標準出力に流す)
 
@@ -31,6 +36,8 @@ live:
   --from-cmd <コマンド> 照合の側を cmd.exe /c で起動し、その標準出力を読む(PowerShell のパイプは使えない。README)
   --exit-after 秒       この秒数で自動的に閉じる
   --latency-ms 0        遅延補正
+  --control-port N      UI との制御の口(127.0.0.1。0 なら空きを選び CONTROL_PORT=<番号> を標準エラーに書く。008)
+  --preview-port N      出力プレビューの口(幅 320 の RGBA8 を 1 秒に約 10 回)
   (live の既定:--theta 8 --lose-theta 5 --lose-sec 3 --settle-n 5 --reanalysis-n 5 --interval 15 --absorb-sec 2)
 
 共通:
@@ -254,7 +261,7 @@ fn real_main() -> Result<(), String> {
         }
         "live" => {
             let mut known = COMMON.to_vec();
-            known.extend(["--window", "--display", "--list-displays", "--status", "--stale-sec", "--exit-after", "--latency-ms", "--interval", "--from-cmd"]);
+            known.extend(["--window", "--display", "--list-displays", "--status", "--stale-sec", "--exit-after", "--latency-ms", "--interval", "--from-cmd", "--control-port", "--preview-port"]);
             a.check(&known)?;
             // 003 の数値で推した設定を live の既定にする(引数で上書きできる)
             let d = |k: &str, v: f64| a.f(k, v);
@@ -275,6 +282,8 @@ fn real_main() -> Result<(), String> {
                 show_status: a.has("--status"),
                 stale_sec: a.f("--stale-sec", 3.0)?,
                 from_cmd: a.get("--from-cmd").map(|s| s.to_string()),
+                control_port: a.get("--control-port").map(|s| s.parse::<u16>()).transpose().map_err(|_| "--control-port は番号")?,
+                preview_port: a.get("--preview-port").map(|s| s.parse::<u16>()).transpose().map_err(|_| "--preview-port は番号")?,
             };
             eprintln!("{}", header(&params, &pcfg, "-"));
             live::run(params, pcfg, cfg)?;
@@ -286,6 +295,15 @@ fn real_main() -> Result<(), String> {
             }
             let inp = data::load(&PathBuf::from(&a.pos[1]), &PathBuf::from(&a.pos[2]), a.get("--mode").unwrap_or("A"), a.get("--cond").ok_or("--cond を指定する")?, a.get("--method").unwrap_or("ABC"))?;
             feed(&inp, a.has("--inject-errors"), a.f("--start", 0.0)?);
+        }
+        "ctl" => {
+            a.check(&["--for", "--every", "--preview"])?;
+            if let Some(pp) = a.get("--preview") {
+                let pp: u16 = pp.parse().map_err(|_| "--preview はポート番号")?;
+                std::thread::spawn(move || preview_reader(pp));
+            }
+            let port: u16 = a.pos.get(1).ok_or("ポートを指定する")?.parse().map_err(|_| "ポートは番号")?;
+            ctl(port, a.pos.get(2).map(PathBuf::from), a.f("--for", 10.0)?, a.f("--every", 1.0)?)?;
         }
         "bench-seek" => {
             a.check(&["--n", "--size"])?;
@@ -365,4 +383,91 @@ fn feed(inp: &data::Inputs, inject: bool, start: f64) {
             return; // 受け手が終わった
         }
     }
+}
+
+/// 008 の確認用の道具:制御の口に接続し、届いたものを表示し、台本(1 行に「接続からの秒 JSON」)のコマンドを送る
+fn ctl(port: u16, script: Option<PathBuf>, dur: f64, every: f64) -> Result<(), String> {
+    use std::io::{BufRead, Write};
+    let s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("接続できない: {e}"))?;
+    let t0 = std::time::Instant::now();
+    let rd = s.try_clone().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let mut last = -1e9f64;
+        let mut n = 0u64;
+        for line in std::io::BufReader::new(rd).lines() {
+            let Ok(line) = line else { break };
+            let t = t0.elapsed().as_secs_f64();
+            let is_state = line.contains("\"type\":\"state\"");
+            if is_state {
+                n += 1;
+                if t - last < every {
+                    continue;
+                }
+                last = t;
+            }
+            println!("[{t:6.2}s] {}{line}", if is_state { format!("(state #{n}) ") } else { String::new() });
+        }
+        println!("[{:6.2}s] 接続が切れた", t0.elapsed().as_secs_f64());
+    });
+    let mut cmds: Vec<(f64, String)> = Vec::new();
+    if let Some(p) = script {
+        let txt = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        for l in txt.lines() {
+            let l = l.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            if let Some((t, j)) = l.split_once(' ') {
+                cmds.push((t.parse().map_err(|_| format!("台本の時刻が読めない: {l}"))?, j.trim().to_string()));
+            }
+        }
+    }
+    let mut w = s;
+    for (t, j) in cmds {
+        let wait = t - t0.elapsed().as_secs_f64();
+        if wait > 0.0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(wait));
+        }
+        println!("[{:6.2}s] 送る: {j}", t0.elapsed().as_secs_f64());
+        if w.write_all(j.as_bytes()).and_then(|_| w.write_all(b"\n")).is_err() {
+            break;
+        }
+    }
+    let wait = dur - t0.elapsed().as_secs_f64();
+    if wait > 0.0 {
+        std::thread::sleep(std::time::Duration::from_secs_f64(wait));
+    }
+    Ok(())
+}
+
+/// 出力プレビューの口から 1 枚ずつ読み、大きさと明るさの平均を 1 秒ごとに表示する
+fn preview_reader(port: u16) {
+    use std::io::Read;
+    let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        println!("プレビュー: 接続できない");
+        return;
+    };
+    let t0 = std::time::Instant::now();
+    let mut n = 0u64;
+    let mut last = -1.0f64;
+    loop {
+        let mut hd = [0u8; 8];
+        if s.read_exact(&mut hd).is_err() {
+            break;
+        }
+        let w = u32::from_le_bytes(hd[0..4].try_into().unwrap());
+        let h = u32::from_le_bytes(hd[4..8].try_into().unwrap());
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        if s.read_exact(&mut px).is_err() {
+            break;
+        }
+        n += 1;
+        let t = t0.elapsed().as_secs_f64();
+        if t - last >= 1.0 {
+            last = t;
+            let mean = px.chunks_exact(4).map(|p| (p[0] as u64 + p[1] as u64 + p[2] as u64) / 3).sum::<u64>() as f64 / (w * h).max(1) as f64;
+            println!("[{t:6.2}s] プレビュー #{n}: {w}x{h} 明るさの平均 {mean:.1}");
+        }
+    }
+    println!("プレビュー: 切れた({n} 枚)");
 }

@@ -14,11 +14,21 @@ cd $REPO
 cmd.exe /c "$ENVS $CARGO build --release -p matcher --examples" 2>&1 | tr -d '\r' | tail -2
 cmd.exe /c "$ENVS $CARGO build --release --manifest-path spikes\\sync-playback\\Cargo.toml" 2>&1 | tr -d '\r' | tail -2
 T=/mnt/g/vj-work/dist-target/release
+# UI(app.exe、指示書 007)。環境変数 APP_EXE(WSL のパス)で作り済みのものを渡せる。
+# なければここでビルドを試し、失敗しても UI なしで配布物を作る(試作版の起動だけになる)
+APP=${APP_EXE:-}
+if [ -z "$APP" ]; then
+  if cmd.exe /c "$ENVS $CARGO build --release -p app" 2>&1 | tr -d '\r' | tail -2; then
+    [ -f "$T/app.exe" ] && APP="$T/app.exe"
+  fi
+fi
+if [ -n "$APP" ] && [ -f "$APP" ]; then HAS_APP=1; else HAS_APP=0; echo "注: app.exe がない。UI なしで作る"; fi
 rm -rf "$STAGE"; mkdir -p "$STAGE"
 cp $T/sync-playback.exe "$STAGE/player.exe"
 cp $T/examples/live.exe "$STAGE/matcher-live.exe"
 cp $T/examples/build_library.exe "$STAGE/build-library.exe"
 cp "$FF" "$STAGE/ffmpeg.exe"
+[ "$HAS_APP" = 1 ] && cp "$APP" "$STAGE/app.exe"
 cp packaging/start.cmd "$STAGE/"
 # PowerShell 5.1 が日本語を読めるよう BOM つき UTF-8 にする
 printf '\xEF\xBB\xBF' > "$STAGE/launch.ps1"; cat packaging/launch.ps1 >> "$STAGE/launch.ps1"
@@ -28,6 +38,6 @@ echo "$VER" > "$STAGE/VERSION.txt"
 printf '\xEF\xBB\xBF' > "$STAGE/installer.iss"; cat packaging/installer.iss >> "$STAGE/installer.iss"
 cd "$STAGE"
 ISCC="$(ls /mnt/c/Users/*/AppData/Local/Programs/Inno\ Setup\ 6/ISCC.exe | head -1)"
-WSLENV=VJ_DIST_VERSION:VJ_DIST_OUT VJ_DIST_VERSION="$VER" VJ_DIST_OUT='G:\vj-work\dist' "$ISCC" /Q installer.iss
+WSLENV=VJ_DIST_VERSION:VJ_DIST_OUT:VJ_HAS_APP VJ_HAS_APP="$HAS_APP" VJ_DIST_VERSION="$VER" VJ_DIST_OUT='G:\vj-work\dist' "$ISCC" /Q installer.iss
 rm -f "$STAGE/installer.iss"
 ls -la $OUT/*.exe

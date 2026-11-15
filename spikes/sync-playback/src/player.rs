@@ -55,6 +55,8 @@ pub struct Player {
     pub cfg: PlayerCfg,
     pub sync: Sync,
     pub events: Vec<Event>,
+    /// 前に取り出してから起きた出来事(live が状態を作るために取り出す)
+    pub fresh: Vec<Event>,
     song_paths: HashMap<i64, PathBuf>,
     dec: Option<Decoder>,
     dec_song: Option<i64>,
@@ -88,6 +90,7 @@ impl Player {
             cfg,
             sync: Sync::new(params),
             events: Vec::new(),
+            fresh: Vec::new(),
             song_paths,
             dec: None,
             dec_song: None,
@@ -176,6 +179,10 @@ impl Player {
                 }
                 _ => {}
             }
+        }
+        self.fresh.extend(evs.iter().cloned());
+        if self.fresh.len() > 1000 {
+            self.fresh.drain(..500);
         }
         self.events.extend(evs);
         // 長く動かすとき(live)に出来事の記録が増え続けないようにする
@@ -324,6 +331,16 @@ impl Player {
             self.cur_song = song;
             out.changed = true;
         }
+    }
+
+    /// いま出している MV の尺(ffmpeg が書いたもの)
+    pub fn mv_duration(&self) -> Option<f64> {
+        self.dec.as_ref().and_then(|d| d.with(|st| st.duration))
+    }
+
+    /// 曲のファイル
+    pub fn song_path(&self, song: i64) -> Option<&PathBuf> {
+        self.song_paths.get(&song)
     }
 
     pub fn shown(&self) -> Option<(&Frame, i64)> {

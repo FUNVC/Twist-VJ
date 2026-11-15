@@ -232,6 +232,22 @@ live の既定(003 の数値で推した値。引数で変えられる):`--theta
 | F | フルスクリーン / 窓 |
 | Esc を 2 回(2 秒以内) | 終わる(1 回だけでは終わらない) |
 
+### UI からの操作(008)
+
+`--control-port <番号>`(0 なら空きを選び、標準エラーに `CONTROL_PORT=<番号>`)で、`127.0.0.1` の TCP で UI からの接続を待つ。
+約束は `docs/architecture/control-protocol.md`。接続がなくても今までどおり動く(キーも効く)。
+`--preview-port <番号>` で出力プレビュー(幅 320、RGBA8、1 秒に約 10 回)。
+
+```powershell
+& $exe live G:\vj-work\generic --window --status --control-port 47800 --preview-port 47801 --from-cmd "G:\path\run_matcher.cmd"
+# 別の端末から:届いたものを表示し、台本(1 行に「秒 JSON」)のコマンドを送る
+& $exe ctl 47800 script.txt --for 30 --every 1 --preview 47801
+```
+
+レイヤーは下から「汎用素材」(`generic`。フォルダを順に流す。MV が出ている間は隠れる)、「自動(MV)」(`auto`)。
+UI から手動レイヤーを足し、クリップを起動できる。隠れているレイヤー(不透明度 0、または連動で隠れている)はデコードを止める。
+ループしないクリップが終わると、そのレイヤーは空になる。
+
 閉じると「live のまとめ」(描画したフレーム数、入力の行数・壊れた行、フレームの内訳 MV / 汎用素材 / 切り替え中 / 黒)が出る。
 
 ## ファイル
@@ -245,4 +261,6 @@ live の既定(003 の数値で推した値。引数で変えられる):`--theta
 | `src/player.rs` | score と play で共通:ロック → デコーダーの起動・頭出し → 最も近いフレームを選ぶ → フェード |
 | `src/score.rs` | 窓なしの採点と表 |
 | `src/play.rs` | 窓(wgpu + winit)、音(cpal)と基準時計、キー、文字 |
-| `src/live.rs` | 005 の live:標準入力(または `--from-cmd`)の JSON、汎用素材のループ、MV との混ぜ合わせ、キー |
+| `src/live.rs` | 005 の live:標準入力(または `--from-cmd`)の JSON、汎用素材のループ、MV との混ぜ合わせ、キー。008 のレイヤー・コマンド・state |
+| `src/control.rs` | 008:制御の口(TCP、JSON 1 行ずつ)と出力プレビューの口。読み書きは別スレッド |
+| `src/comp.rs` | 008:レイヤーを重ねる描画(オフスクリーンに重ね順で描き、画面へ。ブレンド、プレビューの読み出し) |

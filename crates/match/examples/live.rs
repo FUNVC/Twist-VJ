@@ -183,10 +183,14 @@ impl Engine {
                 )
             })
             .collect();
+        // その塊の入力の最大(dBFS)。16 kHz に直した後の値で代える(UI の入力レベル表示用)
+        let peak = c.iter().fold(0.0f32, |p, v| p.max(v.abs())) as f64;
+        let level_db = 20.0 * (peak + 1e-12).log10();
         let line = format!(
-            "{{\"t\": {}, \"epoch\": {}, \"cands\": [{}]}}\n",
+            "{{\"t\": {}, \"epoch\": {}, \"level_db\": {}, \"cands\": [{}]}}\n",
             common::num(t, 4),
             ep.map(|e| format!("{e:.6}")).unwrap_or_else(|| "null".into()),
+            common::num(level_db.max(-120.0), 1),
             cands.join(", ")
         );
         let mut out = std::io::stdout().lock();

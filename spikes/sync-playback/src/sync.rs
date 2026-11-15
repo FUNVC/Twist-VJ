@@ -222,6 +222,28 @@ impl Sync {
         }
     }
 
+    /// 持続条件を確かめている途中の曲(いまのロックと違う曲・位置が、直近の結果の第 1 候補にある)。
+    /// (曲, 続いた時点数)
+    pub fn checking(&self) -> Option<(i64, usize)> {
+        let cur = (*self.hist.back()?)?;
+        if Some(cur.song) == self.banned {
+            return None;
+        }
+        if let (Some(l), Some(m)) = (&self.locked, &self.mapping) {
+            if l.song == cur.song && (m.pos(cur.t, 0.0) - cur.pos).abs() <= self.p.relock_tol {
+                return None;
+            }
+        }
+        let mut n = 1;
+        for h in self.hist.iter().rev().skip(1) {
+            match h {
+                Some(h) if h.song == cur.song && (h.pos + h.speed * (cur.t - h.t) - cur.pos).abs() <= self.p.consist_tol => n += 1,
+                _ => break,
+            }
+        }
+        Some((cur.song, n))
+    }
+
     fn persisted(&self) -> Option<Top> {
         let n = self.p.persist_n.max(1);
         if self.hist.len() < n {

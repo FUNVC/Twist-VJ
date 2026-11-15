@@ -34,7 +34,10 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
-    let args = common::Args::parse(&[]);
+    let args = common::Args::parse(&["json"]);
+    // --json: 1 曲ごとに {"file","status","error","index","total"} を標準出力に書く(UI のライブラリ表示用)。
+    // ほかの表示は標準エラーに回す
+    let json = args.flag("json");
     if args.pos.len() < 2 {
         eprintln!("使い方: build_library <MVフォルダ> <出力フォルダ> [--exclude 文字列 ...]");
         std::process::exit(2);
@@ -61,12 +64,31 @@ fn main() {
         std::process::exit(1);
     }
     let t_all = Instant::now();
+    let total = videos.len();
+    let report = |i: usize, v: &Path, status: &str, err: &str| {
+        if json {
+            println!(
+                "{{\"file\": {}, \"status\": {}, \"error\": {}, \"index\": {}, \"total\": {}}}",
+                common::json_str(&v.to_string_lossy()),
+                common::json_str(status),
+                if err.is_empty() { "null".to_string() } else { common::json_str(err) },
+                i,
+                total
+            );
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        }
+    };
+    macro_rules! say {
+        ($($t:tt)*) => { if json { eprintln!($($t)*) } else { println!($($t)*) } };
+    }
     let mut songs = Vec::new();
     let mut hashes = Vec::new();
-    for v in &videos {
+    for (vi, v) in videos.iter().enumerate() {
         let fname = v.file_name().unwrap().to_string_lossy().to_string();
         if excl.iter().any(|e| fname.contains(e.as_str())) {
-            println!("[外す] {fname}");
+            say!("[外す] {fname}");
+            report(vi, v, "failed", "excluded");
             continue;
         }
         let t0 = Instant::now();
@@ -74,6 +96,7 @@ fn main() {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("[失敗] {fname}: {e}");
+                report(vi, v, "failed", &e.to_string());
                 continue;
             }
         };
@@ -82,7 +105,7 @@ fn main() {
         let t2 = Instant::now();
         let dur = x.len() as f64 / SR as f64;
         let sid = songs.len();
-        println!(
+        say!(
             "[{sid}] {fname}: {dur:.1}s ピーク {:.0}/s ハッシュ {:.0}/s (取り出し {:.1}s, 解析 {:.2}s)",
             h.n_peaks as f64 / dur,
             h.hashes.len() as f64 / dur,
@@ -98,6 +121,7 @@ fn main() {
             n_hashes: h.hashes.len(),
         });
         hashes.push(h);
+        report(vi, v, "done", "");
     }
     let lib = Library::from_songs(songs, &hashes, kind);
     if let Err(e) = lib.save(&out) {
@@ -106,7 +130,7 @@ fn main() {
     }
     let size = std::fs::metadata(out.join("fingerprints.bin")).map(|m| m.len()).unwrap_or(0);
     let (kinds, avg, mx) = lib.bucket_stats();
-    println!(
+    say!(
         "曲 {}、ハッシュ({} ビット){} 件、照合データ {:.1} MB、所要 {:.1}s",
         lib.n_songs(),
         kind.bits(),
@@ -114,5 +138,5 @@ fn main() {
         size as f64 / 1e6,
         t_all.elapsed().as_secs_f64()
     );
-    println!("ハッシュの種類 {kinds}、1 種類あたり 平均 {avg:.2} / 最大 {mx} 件");
+    say!("ハッシュの種類 {kinds}、1 種類あたり 平均 {avg:.2} / 最大 {mx} 件");
 }
