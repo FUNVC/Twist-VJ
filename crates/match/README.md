@@ -1,0 +1,67 @@
+# matcher(crates/match)
+
+照合(ADR 0003 のピーク対ハッシュ)。`spikes/audio-match/` の Python 試作(`common.py`・`matcher.py`)の移植。
+入力は 16 kHz モノラルの音の塊、出力は候補(曲・位置・速度・確信度)。このクレート本体は音声デバイスも映像も知らない。
+ファイルの読み込み(ffmpeg / wav)とマイク入力(cpal)は `examples/` の実行ファイルだけが持つ。
+
+## 実行ファイル(Windows。リポジトリの直下で)
+
+```
+cargo test -p matcher
+cargo build --release -p matcher --examples
+
+# 照合データの作成(MV の音声を ffmpeg.exe で取り出す。ffmpeg は PATH か環境変数 FFMPEG)
+cargo run --release -p matcher --example build_library -- <MVフォルダ> <照合データのフォルダ> [--exclude ファイル名の一部] [--hash 20|32]
+
+# ファイルで照合(001 の run_match.py と同じ形の jsonl。score.py でそのまま採点できる)
+cargo run --release -p matcher --example run_match -- <照合データのフォルダ> <テスト音声.wav> <結果.jsonl> [--method A|AB|ABC] [--augment 曲数] [--limit 秒]
+
+# Python の結果との突き合わせ(時刻ごとの第 1 候補)
+cargo run --release -p matcher --example compare -- <結果.jsonl> <Python の結果.jsonl> [--theta 10]
+
+# 本番用(005 の「プロセス間の約束」の形で標準出力に 1 行ずつ)
+target\release\examples\live.exe --list-devices
+target\release\examples\live.exe <照合データのフォルダ> [--device 番号|名前の一部] [--channel 1|2|mean] [--method A]
+target\release\examples\live.exe <照合データのフォルダ> --simulate <テスト音声.wav> [--limit 秒]
+```
+
+- `run_match` のテスト音声は `.wav`(scipy の `resample_poly` と同じ式で 16 kHz に)、`.f32`(16 kHz モノラル f32le。
+  Python の `to_match_sr` の出力をそのまま渡して突き合わせる用)、そのほか(ffmpeg で 16 kHz に)。
+  処理時間は `<結果>.meta.json` に書く。`--augment N` は照合データの曲を複製して N 曲相当にする測定用(人工的に増やした照合データ)
+- `live` の主な引数: `--device`(省くと既定の入力)、`--channel 1|2|mean`(既定 1)、`--method`(既定 A = テンポのみ。軽い)、
+  `--chunk 0.5`、`--max-lag 1.5`(これより遅れたら古い音を捨てて追いつき、標準エラーに警告)、`--stall-sec 2`(入力がこの秒数来なければ再接続)、
+  `--fallback-after 10`(指定した・使っていたデバイスが見つからないまま、この回数失敗したら既定の入力に切り替える)、
+  `--duration 秒`(確認用)、`--stat-every 10`(状態を標準エラーに書く間隔)
+- `live` の標準出力は JSON の行だけ。ログ・警告・状態は標準エラー
+
+## ハッシュの種類(`build_library --hash`)
+
+| | `--hash 20`(既定) | `--hash 32`(拡張) |
+|---|---|---|
+| 中身 | ピーク対 (q1 8 + dq 6 + dt 6 ビット)。001 の Python と同じ | アンカー + 相手 2 つ (q1 8 + dq2 6 + dt2 6 + dq3 6 + dt3 6 ビット)。相手はピーク対と同じ範囲から時刻の早い順に 8 個まで、その 2 つの組すべて |
+| 結果 | Python と同じ(確信度も同じ尺度) | 確信度が低めに出る。**しきい値は 10 ではなく 5 くらいが同じ働き** |
+| 重さ(方式 A、1 コア) | 5 曲 2%、50 曲相当 約 11%、300 曲相当 実時間を超える | 300 曲相当でも 2〜3% |
+| 照合データ | 1 曲(3 分)あたり 約 1 MB | 約 1.9 MB |
+
+照合データのフォルダにどちらの種類かが入っているので、`run_match` と `live` は自動で合わせる。
+
+## 照合データの形式
+
+`<フォルダ>/songs.json`(曲の一覧。`path` は MV の絶対パス)と `<フォルダ>/fingerprints.bin`
+(`MFP1`、版、ハッシュのビット数 20/32、曲数、曲ごとの (ハッシュ u32, 原曲フレーム u32) の並び)。
+Python の `.npz` とは互換でない。曲の順(= 曲番号)はパスの文字列の順で、Python の build_library.py を WSL で走らせたときと同じ。
+
+## 外から見た使い方
+
+```rust
+use std::sync::Arc;
+use matcher::{Library, Method, StreamingMatcher};
+
+let lib = Arc::new(Library::load(path)?);              // songs.json + fingerprints.bin
+let mut m = StreamingMatcher::new(lib.clone(), Method::A);
+let est: Vec<matcher::Estimate> = m.push(&chunk16k);   // 0.5 秒ごとなど。確信度の高い順
+// Estimate { song, pos(push した最後のサンプルの時点の原曲位置 [s]), speed, conf, hyp, a, b }
+```
+
+- `matcher::build_song_hashes(&x16, HashKind::Pair20) -> SongHashes`、`Library::from_songs(songs, &hashes, kind)`、`Library::save(dir)` で照合データを作る
+- `matcher::dsp::Resampler`:有理比のリサンプラ(塊で流せる。出力 m は入力の m·down/up に中心が来る)

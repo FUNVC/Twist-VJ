@@ -5,3 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+# 照合データの曲の一覧(songs.json)の読み書き
+serde_json = "1.0.154"
+
+[dev-dependencies]
+# 検証用・本番用の実行ファイル(examples/)だけが使う
+cpal = "0.18.2"
+hound = "3.5.1"
