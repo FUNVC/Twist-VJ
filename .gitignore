@@ -1,0 +1,24 @@
+/target
+**/__pycache__/
+*.pyc
+.venv/
+.env
+
+# 検証素材と生成物(著作物を含む)。リポジトリの外に置くのが原則。念のための除外
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.avi
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.aac
+*.ogg
+*.opus
+*.npy
+*.npz
+*.pkl
+/spikes/**/work/
+/spikes/**/out/

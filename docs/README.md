@@ -1,0 +1,20 @@
+# docs
+
+仕様はここが唯一の正。`HANDOFF.md` は経緯の記録。
+
+| パス | 内容 |
+|---|---|
+| `process.md` | 開発体制、運用ルール、指示書のテンプレート |
+| `product/concept.md` | コンセプト、設計原則、利用シナリオ |
+| `product/spec.md` | 機能仕様、MVPの範囲、やらないこと |
+| `product/verification.md` | 技術検証ステップ |
+| `product/decisions.md` | v1 から変わらない決定事項 |
+| `product/changes-from-v1.md` | v1 から変わったこと |
+| `product/open-questions.md` | 未決事項 |
+| `architecture/stack.md` | 技術スタック |
+| `architecture/tech-notes.md` | 技術メモ(性能、スレッド、時計) |
+| `architecture/repository.md` | リポジトリ構成 |
+| `architecture/adr/` | 設計判断の記録 |
+| `design/` | デザインシステム |
+| `tasks/` | 指示書(`NNN-名前.md`) |
+| `archive/` | 過去の経緯(正ではない) |
