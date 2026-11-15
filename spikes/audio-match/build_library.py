@@ -8,12 +8,14 @@
 --exclude に指定した文字列をファイル名に含む MV は照合データに入れない
 (ライブラリ外の曲として make_testmix.py で使うため)。
 
-素材フォルダには書き込まない。
+素材フォルダには書き込まない。songs.json の path には MV の絶対パスを入れる(live_match.py が出力の file に使う)。
+読めない動画・音声のない動画は飛ばして続ける(005)。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -21,13 +23,21 @@ import numpy as np
 
 import common as C
 
+for _s in (sys.stdout, sys.stderr):  # Windows のコンソール(cp932)で韓国語などの曲名を出しても落ちないように
+    try:
+        _s.reconfigure(errors="backslashreplace")
+    except Exception:
+        pass
+
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("material", type=Path)
     ap.add_argument("work", type=Path)
     ap.add_argument("--exclude", nargs="*", default=[], help="照合データから外す MV(ファイル名の一部)")
+    ap.add_argument("--no-audio", action="store_true", help="確認用の library/audio/*.wav を書かない")
     args = ap.parse_args()
+    args.material = args.material.absolute()
 
     videos = C.list_media(args.material, C.VIDEO_EXT)
     if not videos:
@@ -43,13 +53,21 @@ def main() -> None:
             print(f"[外す] {v.name}")
             continue
         t0 = time.perf_counter()
-        x = C.load_audio(v, C.SR)
+        try:
+            x = C.load_audio(v, C.SR)
+        except Exception as e:
+            print(f"[飛ばす] {v.name}: 音声を取り出せない({type(e).__name__})")
+            continue
+        if len(x) < C.SR * 5:
+            print(f"[飛ばす] {v.name}: 音声がない、または 5 秒未満")
+            continue
         t1 = time.perf_counter()
         h, t, n_peaks = C.build_song_hashes(x)
         t2 = time.perf_counter()
         sid = len(songs)
         wav = lib_dir / "audio" / f"{sid:03d}.wav"
-        C.save_wav(wav, x, C.SR)  # 確認用(作業フォルダ内。リポジトリには入れない)
+        if not args.no_audio:
+            C.save_wav(wav, x, C.SR)  # 確認用(作業フォルダ内。リポジトリには入れない)
         dur = len(x) / C.SR
         songs.append({"id": sid, "name": v.stem, "path": str(v), "duration": dur,
                       "n_peaks": int(n_peaks), "n_hashes": int(len(h))})

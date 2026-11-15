@@ -1,15 +1,19 @@
 [project]
 name = "audio-match-spike"
 version = "0.1.0"
-description = "Spike: identify song / position / speed from a DJ mix (file input)"
+description = "Spike: identify song / position / speed from a DJ mix (file input / live input)"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
     "soundfile>=0.12",
-    "pedalboard>=0.9",
     "imageio-ffmpeg>=0.5",
-    "pylibrb>=0.1.2",
+    # live_match.py(005): マイク入力とストリーミングのリサンプル
+    "sounddevice>=0.4",
+    "soxr>=0.3",
+    # テスト音声の生成(001)だけで使う。Windows の本番用の環境には入れない
+    "pedalboard>=0.9; sys_platform != 'win32'",
+    "pylibrb>=0.1.2; sys_platform != 'win32'",
 ]
 
 [tool.uv]

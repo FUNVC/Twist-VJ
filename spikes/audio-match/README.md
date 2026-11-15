@@ -261,3 +261,102 @@ uv run python score.py $W --out scores_mic.md
 uv run python make_sim_recording.py $W $W/rec_sim/A/sim_s1.wav --mode A --delay 0.2345 --clock-ppm 100 --snr-db 20 --room
 uv run python align_recording.py $W $W/rec_sim/A/sim_s1.wav --mode A --name sim_s1
 ```
+
+---
+
+# 本番用の照合(005)
+
+指示書: [`docs/tasks/005-live-quick-build.md`](../../docs/tasks/005-live-quick-build.md) の A。
+
+マイク(またはライン入力)から聴いて照合し、0.5 秒ごとに候補を **標準出力に JSON で 1 行**書く(形は指示書の「プロセス間の約束」)。
+ログ・警告・状態は標準エラーだけに書く。再生の側(`spikes/sync-playback` の `live`)にパイプでつなぐ。
+
+## 準備(Windows の PowerShell。PC ごとに初回だけ)
+
+仮想環境は `G:\vj-work\venv-live` に作る(ノート PC では場所を読み替える。C: に置かなくてよい)。
+`pyproject.toml` の依存のうち、テスト音声の生成用(pedalboard・pylibrb)は Windows では入らない。
+
+```powershell
+cd G:\vj\spikes\audio-match
+$env:UV_PROJECT_ENVIRONMENT = "G:\vj-work\venv-live"
+$env:UV_CACHE_DIR = "G:\vj-work\uv-cache"       # ダウンロードの置き場も G: に(C: の空きを使わない)
+& "$env:USERPROFILE\.local\bin\uv.exe" sync --python 3.11
+```
+
+以下、毎回この 2 行を先に貼る:
+
+```powershell
+$py = "G:\vj-work\venv-live\Scripts\python.exe"
+cd G:\vj\spikes\audio-match
+```
+
+## 照合データを作る(MV フォルダを変えたとき・ノート PC に移したとき。1 コマンド)
+
+```powershell
+& $py build_library.py G:\VJMV\MV G:\vj-work\live --no-audio
+```
+
+- MV フォルダの下(再帰)の動画をすべて入れる。`songs.json` の `path` に **MV の絶対パス**が入り、出力の `file` になる。
+  ノート PC では MV の場所が変わるので、そこでこのコマンドを実行し直す(1 曲 1 秒ほど)
+- 読めない動画・音声のない動画は `[飛ばす]` と出して続ける
+- 作業フォルダ(`G:\vj-work\live`)の下に `library\` ができる
+
+## デバイスの一覧(音は出ない)
+
+```powershell
+& $py live_match.py G:\vj-work\live --list-devices
+```
+
+`== Windows WASAPI` の中から入力デバイスの番号か名前を選ぶ。番号は PC ごと・抜き差しで変わるので、**名前の一部で指定する方が安全**
+(例 `--device "Studio 24c"`)。省くと WASAPI の既定の入力。
+
+## 本番の起動
+
+```powershell
+& $py live_match.py G:\vj-work\live --device "Studio 24c" | <再生の側のコマンド>
+```
+
+| 引数 | 既定 | 意味 |
+|---|---|---|
+| `--device` | WASAPI の既定の入力 | 番号 または 名前の一部 |
+| `--channel` | `1` | 使うチャンネル `1` / `2` / `mean`(ステレオのライン入力なら `mean` でもよい。マイクアレイでは `1`) |
+| `--method` | `A` | 照合の方式。`A`(テンポのみ、軽い)/ `AB` / `ABC`(重い。曲数が少ないときだけ) |
+| `--chunk` | `0.5` | 照合の塊の秒数。重いときは `1.0` にすると処理は約半分(行の間隔も 1 秒になる) |
+| `--max-lag` | `1.5` | これより遅れたら古い音を捨てて追いつく(捨てた分は無音として扱い、時刻はずらさない) |
+| `--stall-sec` | `2` | 入力がこの秒数来なければ再接続する |
+| `--fallback-after` | `10` | 使っていたデバイスが見つからないまま再接続がこの回数失敗したら、既定の入力に切り替える |
+| `--simulate <wav>` | | マイクの代わりに wav を実時間で流す(音は出さない)。`--limit 秒` で先頭だけ |
+| `--duration` | | マイク入力を指定秒数で終える(確認用) |
+
+標準エラーに 10 秒ごとに「入力の最大 dBFS」「処理の時間(塊に対する %)」「最後の行の音の古さ」が出る。
+処理が 100% に近づいたら曲数を減らすか `--chunk 1.0`。
+
+### 動作確認(マイクなし)
+
+```powershell
+& $py live_match.py G:\vj-work\live --simulate G:\vj-work\mixes\A\clean.wav > G:\vj-work\live\out.jsonl
+```
+
+### 曲数を増やしたときの処理時間(人工的に複製した照合データで測る)
+
+```powershell
+& $py bench_live.py G:\vj-work\live G:\vj-work\mixes\A\clean.wav --songs 0 20 30 50
+```
+
+ノート PC で一度これを走らせ、「最大 %」が 60% を超えない曲数までを本番で使う。
+
+## epoch(基準時計)の求め方
+
+- 録音コールバックの `inputBufferAdcTime`(塊の先頭サンプルが AD 変換された時刻。PortAudio のストリーム時計)を使う
+- ストリーム時計 → UNIX 秒の換算: 同じコールバックの中で `currentTime` と高精度のシステム時刻
+  (Windows は `GetSystemTimePreciseAsFileTime`。Python 3.11 の `time.time()` は 15.6 ms 刻みなので使わない)を読み、
+  その差の直近約 3000 回分の最小値
+- 塊ごとの (通しのサンプル番号, 時刻) に直近 60 秒で直線を当てる(傾き = 実際のサンプリング周波数。±1000 ppm 以内のときだけ採用、
+  切片は中央値)。コールバックの揺れを均し、録音機器とシステム時刻の速さの違いも追う
+- 行の `epoch` = その行の最後のサンプル(境界)の番号を直線に入れた値。照合にかかった時間は入らない
+- リサンプル(soxr、位相の遅れなし)の出力 n 個目 = 入力の n × (入力の周波数 / 16000) 個目として対応させる
+- 音を捨てたとき・再接続したときは、途切れた長さだけ無音を照合器に渡して `t` と `epoch` の対応を保つ(20 秒を超える途切れは照合器を作り直す)
+
+**誤差の見立て**: 002 の録音(Studio 24c、WASAPI、latency=high)では、時刻印から出した遅れがソフトで数えた遅れより 10 ms 大きかった
+(`inputBufferAdcTime` が `currentTime` より 10 ms 後になっている。PortAudio の WASAPI の作り)。この **一定のずれ**は再生の側の遅延補正で吸収する。
+揺れ(コールバックごとのばらつき)は直線当てで 1 ms 程度以下に均されるはず。WASAPI 以外(MME など)ではずれの大きさが変わるので、遅延補正を合わせ直す。

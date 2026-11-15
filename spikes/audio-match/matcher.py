@@ -75,10 +75,12 @@ class StreamingMatcher:
         self.ex = C.StreamingPeakExtractor()
         self.peaks: list[C.Peaks] = []
         self.hashed_until = 0
-        self.m_hyp = np.zeros(0, np.int32)
-        self.m_song = np.zeros(0, np.int32)
-        self.m_tref = np.zeros(0, np.int64)
-        self.m_tq = np.zeros(0, np.int64)
+        # 一致は引いた塊(バッチ)ごとに持つ(005 で高速化。毎回の全体の連結・間引きをやめた)。
+        # バッチ k の入力時刻はすべてバッチ k+1 より前(アンカーの範囲が重ならず増えていく)なので、
+        # 全バッチを順に並べたものは、以前の 1 本の配列と同じ順序になる。
+        # 各バッチ: (tq_min, tq_max, hyp, song, tref, tq, hs, key)
+        #   hs = 仮説 × n_songs + 曲、key = 切片の度数を数えるキー(一致ごとに変わらないので引いたときに 1 度だけ計算)
+        self.batches: list[tuple] = []
         self.n_songs = len(lib.songs)
         self.timing = {"extract": 0.0, "lookup": 0.0, "analyze": 0.0}
 
@@ -124,27 +126,48 @@ class StreamingMatcher:
         tq_of = np.tile(pr.t1, len(self.hyps))
         H, hyp_of, tq_of = H[OK], hyp_of[OK], tq_of[OK]
         qi, song, tref = self.lib.lookup(H)
-        self.m_hyp = np.concatenate([self.m_hyp, hyp_of[qi]])
-        self.m_song = np.concatenate([self.m_song, song])
-        self.m_tref = np.concatenate([self.m_tref, tref.astype(np.int64)])
-        self.m_tq = np.concatenate([self.m_tq, tq_of[qi]])
+        hyp, tref, tq = hyp_of[qi], tref.astype(np.int64), tq_of[qi]
+        hs = hyp.astype(np.int64) * self.n_songs + song
+        off = tref - self.alpha[hyp] * tq
+        ob = np.floor(off / self.OBIN).astype(np.int64)
+        if len(tq):
+            key = hs * (1 << 24) + (ob + (1 << 23))
+            self.batches.append((int(tq.min()), int(tq.max()), hyp, song, tref, tq, hs, key))
+
+    def _cat(self, j: int) -> np.ndarray:
+        if not self.batches:
+            return np.zeros(0, np.int64)
+        return np.concatenate([b[j] for b in self.batches])
+
+    # 以前の 1 本の配列の形(デバッグ・互換用)
+    m_hyp = property(lambda self: self._cat(2))
+    m_song = property(lambda self: self._cat(3))
+    m_tref = property(lambda self: self._cat(4))
+    m_tq = property(lambda self: self._cat(5))
 
     # ------------------------------------------------------------ 解析
     def _analyze(self, now_frame: float) -> list[Estimate]:
         fit_from = now_frame - self.FIT_WIN / C.FRAME_SEC
         det_from = now_frame - self.DET_WIN / C.FRAME_SEC
-        if len(self.m_tq) and self.m_tq[0] < fit_from:
-            k = self.m_tq >= fit_from
-            self.m_hyp, self.m_song = self.m_hyp[k], self.m_song[k]
-            self.m_tref, self.m_tq = self.m_tref[k], self.m_tq[k]
-        det = self.m_tq >= det_from
-        if det.sum() == 0:
+        # 古い一致を捨てる(以前の m_tq >= fit_from と同じ結果、同じ順序)
+        nb = []
+        for b in self.batches:
+            if b[1] < fit_from:
+                continue
+            if b[0] < fit_from:
+                k = b[5] >= fit_from
+                arr = [a[k] for a in b[2:]]
+                b = (int(arr[3].min()), b[1], *arr)
+            nb.append(b)
+        self.batches = nb
+        keys = []
+        for b in self.batches:
+            if b[1] < det_from:
+                continue
+            keys.append(b[7] if b[0] >= det_from else b[7][b[5] >= det_from])
+        if not keys or sum(len(k) for k in keys) == 0:
             return []
-        hyp, song, tref, tq = self.m_hyp[det], self.m_song[det], self.m_tref[det], self.m_tq[det]
-        off = tref - self.alpha[hyp] * tq
-        ob = np.floor(off / self.OBIN).astype(np.int64)
-        key = (hyp.astype(np.int64) * self.n_songs + song) * (1 << 24) + (ob + (1 << 23))
-        uk, cnt = np.unique(key, return_counts=True)
+        uk, cnt = np.unique(np.concatenate(keys), return_counts=True)
         # 隣の切片ビンも足す
         if len(uk) > 1:
             same_prev = np.r_[False, (uk[1:] - uk[:-1] == 1)]
@@ -153,6 +176,25 @@ class StreamingMatcher:
         else:
             c2 = cnt
         top = np.argsort(-c2)[: self.TOPK]
+        # 候補の (仮説, 曲) の一致だけを 1 回で取り出し、(仮説, 曲) ごとに分ける(元の順序を保つ)
+        top_ok = top[c2[top] >= 3]
+        groups: dict[int, np.ndarray] = {}
+        if len(top_ok):
+            lut = np.zeros(len(self.hyps) * self.n_songs, bool)
+            lut[(uk[top_ok] // (1 << 24))] = True
+            g_hs, g_tq, g_tr = [], [], []
+            for b in self.batches:
+                k = lut[b[6]]
+                g_hs.append(b[6][k])
+                g_tq.append(b[5][k])
+                g_tr.append(b[4][k])
+            ghs, gtq, gtr = np.concatenate(g_hs), np.concatenate(g_tq), np.concatenate(g_tr)
+            o = np.argsort(ghs, kind="stable")
+            ghs, gtq, gtr = ghs[o], gtq[o], gtr[o]
+            starts = np.r_[0, np.flatnonzero(np.diff(ghs)) + 1]
+            ends = np.r_[starts[1:], len(ghs)]
+            for a0, a1 in zip(starts, ends):
+                groups[int(ghs[a0])] = (gtq[a0:a1], gtr[a0:a1])
         best: dict[int, Estimate] = {}
         for i in top:
             if c2[i] < 3:
@@ -163,15 +205,18 @@ class StreamingMatcher:
             h, s = hs // self.n_songs, hs % self.n_songs
             if s in best and best[s].conf >= c2[i]:
                 continue
-            e = self._refine(h, s, (obin + 0.5) * self.OBIN, now_frame, det_from)
+            e = self._refine(h, s, (obin + 0.5) * self.OBIN, now_frame, det_from, groups[hs])
             if e is not None and (s not in best or e.conf > best[s].conf):
                 best[s] = e
         return sorted(best.values(), key=lambda e: -e.conf)
 
-    def _refine(self, h: int, s: int, center: float, now_frame: float, det_from: float) -> Estimate | None:
-        sel = (self.m_hyp == h) & (self.m_song == s)
-        tq = self.m_tq[sel].astype(np.float64)
-        tr = self.m_tref[sel].astype(np.float64)
+    def _refine(self, h: int, s: int, center: float, now_frame: float, det_from: float,
+                sel: tuple[np.ndarray, np.ndarray] | None = None) -> Estimate | None:
+        if sel is None:
+            m = (self.m_hyp == h) & (self.m_song == s)
+            sel = (self.m_tq[m], self.m_tref[m])
+        tq = sel[0].astype(np.float64)
+        tr = sel[1].astype(np.float64)
         al = self.alpha[h]
         a, b = center, al
         r = tr - (a + b * tq)
