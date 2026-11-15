@@ -1,0 +1,368 @@
+//! 検証 003: 同期再生。照合の結果(001 の Python が出した JSONL)を時刻どおりに届いたものとして読み、
+//! ADR 0001 のアンカーで MV を再生する。使い方は README.md。
+
+mod data;
+mod live;
+mod decoder;
+mod play;
+mod player;
+mod score;
+mod sync;
+
+use player::PlayerCfg;
+use std::path::PathBuf;
+use sync::Params;
+
+const USAGE: &str = "\
+使い方:
+  sync-playback score <作業フォルダ> <MVフォルダ> --mode A --cond clean [オプション]
+  sync-playback play  <作業フォルダ> <MVフォルダ> --mode A --cond clean [オプション]
+  sync-playback bench-seek <MVフォルダ> [--n 5]       (頭出しの速さ。音は出ない)
+  sync-playback live [汎用素材フォルダ] [オプション]    (本番用。標準入力から照合の結果を読む。005)
+  sync-playback feed <作業フォルダ> <MVフォルダ> --mode A --cond clean [--inject-errors]
+                                                     (results/*.jsonl を live の入力の形にして実時間で標準出力に流す)
+
+live:
+  --window              窓で出す(既定はフルスクリーン・枠なし)
+  --display N           出すディスプレイの番号(起動時に一覧が出る)
+  --list-displays       ディスプレイの一覧を出して終わる
+  --status              状態の文字を最初から出す(既定は隠す。H キーで出し入れ)
+  --stale-sec 3         照合の行がこの秒数来なければ汎用素材に戻す
+  --from-cmd <コマンド> 照合の側を cmd.exe /c で起動し、その標準出力を読む(PowerShell のパイプは使えない。README)
+  --exit-after 秒       この秒数で自動的に閉じる
+  --latency-ms 0        遅延補正
+  (live の既定:--theta 8 --lose-theta 5 --lose-sec 3 --settle-n 5 --reanalysis-n 5 --interval 15 --absorb-sec 2)
+
+共通:
+  --method ABC          照合の方式(results/<mode>__<cond>__<method>.jsonl)
+  --theta 8             確信度のしきい値
+  --persist-sec 1.5     持続条件(結果 0.5 秒ごと → 3 時点)
+  --settle-sec 5        ロックから速度を更新し続ける時間
+  --lose-sec 2          支持が途絶えて黒に戻すまで
+  --lose-theta θ        支持とみなす確信度(既定は --theta と同じ)
+  --absorb-sec 1.0      補正の差を吸収する時間(0 = 飛ばす)
+  --absorb-max-ms 300   吸収する差の上限(越えたら飛ばす)
+  --reanalysis-n 1      再解析に使う結果の数(1 = その時点の結果。N = 直近 N 個の中央値)
+  --settle-n 1          ロック直後の速度更新に使う結果の数(1 = その時点の第 1 候補。N = 直近 N 個の中央値)
+  --fade-sec 0.5        フェードイン・アウト
+  --size 1280x720       デコードする絵の大きさ
+  --queue 12            デコーダーの先読み枚数
+score:
+  --intervals off,15,30 再解析の間隔(並べて全部走らせる)
+  --fast                時刻を決め打ちし、デコードを待つ(位置の採点だけ。処理時間は参考にならない)
+  --out-fps 60          出力のフレームレート
+  --tag 名前            出力ファイル名に付ける
+  --dump                ティックごとの CSV も書く
+play:
+  --mute                音のデバイスを開かない(音は出ない。壁時計で進む)
+  --gain-db -20         音量(dB)。既定は -20 dB。0 より大きくはできない
+  --start 秒            テスト音声のこの時刻から始める
+  --exit-after 秒       この秒数で自動的に閉じる
+  --interval off|15|30  再解析の間隔(キー 1/2/3 でも変えられる)
+  --latency-ms 0        遅延補正(映像を何 ms 前倒しするか)
+  --fullscreen
+";
+
+struct Args {
+    pos: Vec<String>,
+    kv: Vec<(String, Option<String>)>,
+}
+
+const FLAGS: [&str; 10] = ["--fast", "--dump", "--mute", "--fullscreen", "--help", "--window", "--list-displays", "--status", "--inject-errors", "--version"];
+
+impl Args {
+    fn parse(v: Vec<String>) -> Args {
+        let mut pos = Vec::new();
+        let mut kv = Vec::new();
+        let mut i = 0;
+        while i < v.len() {
+            let a = &v[i];
+            if a.starts_with("--") {
+                if FLAGS.contains(&a.as_str()) {
+                    kv.push((a.clone(), None));
+                } else {
+                    kv.push((a.clone(), v.get(i + 1).cloned()));
+                    i += 1;
+                }
+            } else {
+                pos.push(a.clone());
+            }
+            i += 1;
+        }
+        Args { pos, kv }
+    }
+    fn get(&self, k: &str) -> Option<&str> {
+        self.kv.iter().rev().find(|(a, _)| a == k).and_then(|(_, v)| v.as_deref())
+    }
+    fn has(&self, k: &str) -> bool {
+        self.kv.iter().any(|(a, _)| a == k)
+    }
+    fn f(&self, k: &str, d: f64) -> Result<f64, String> {
+        match self.get(k) {
+            None => Ok(d),
+            Some(s) => s.parse().map_err(|_| format!("{k} の値が数でない: {s}")),
+        }
+    }
+    fn check(&self, known: &[&str]) -> Result<(), String> {
+        for (k, _) in &self.kv {
+            if !known.contains(&k.as_str()) {
+                return Err(format!("知らないオプション: {k}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_iv(s: &str) -> Result<Option<f64>, String> {
+    if s == "off" {
+        Ok(None)
+    } else {
+        s.parse::<f64>().map(Some).map_err(|_| format!("再解析の間隔が読めない: {s}"))
+    }
+}
+
+fn common(a: &Args) -> Result<(Params, PlayerCfg), String> {
+    let chunk = 0.5;
+    let p = Params {
+        theta: a.f("--theta", 8.0)?,
+        persist_n: ((a.f("--persist-sec", 1.5)? / chunk).round() as usize).max(1),
+        settle_sec: a.f("--settle-sec", 5.0)?,
+        lose_sec: a.f("--lose-sec", 2.0)?,
+        absorb_sec: a.f("--absorb-sec", 1.0)?,
+        absorb_max: a.f("--absorb-max-ms", 300.0)? / 1000.0,
+        lose_theta: a.f("--lose-theta", a.f("--theta", 8.0)?)?,
+        reanalysis_n: (a.f("--reanalysis-n", 1.0)? as usize).max(1),
+        settle_n: (a.f("--settle-n", 1.0)? as usize).max(1),
+        ..Default::default()
+    };
+    let size = a.get("--size").unwrap_or("1280x720");
+    let (w, h) = size.split_once('x').ok_or("--size は 1280x720 の形")?;
+    let w: u32 = w.parse().map_err(|_| "--size")?;
+    let h: u32 = h.parse().map_err(|_| "--size")?;
+    let cfg = PlayerCfg {
+        w,
+        h,
+        cap: a.f("--queue", 12.0)? as usize,
+        fade_sec: a.f("--fade-sec", 0.5)?,
+        back_tol: 0.25,
+        ahead_tol: 1.0,
+        blocking: false,
+    };
+    Ok((p, cfg))
+}
+
+const COMMON: [&str; 16] = [
+    "--settle-n",
+    "--lose-theta",
+    "--reanalysis-n",
+    "--mode", "--cond", "--method", "--theta", "--persist-sec", "--settle-sec", "--lose-sec", "--absorb-sec", "--absorb-max-ms", "--fade-sec", "--size",
+    "--queue", "--help",
+];
+
+fn header(p: &Params, c: &PlayerCfg, method: &str) -> String {
+    format!(
+        "方式 {method}、しきい値 {}、持続 {} 時点、ロック直後の速度更新 {} 秒、外す {} 秒・確信度 {}、再解析に使う結果 {} 個、ロック直後に使う結果 {} 個、吸収 {} 秒・上限 {} ms、フェード {} 秒、デコード {}x{}、先読み {} 枚",
+        p.theta,
+        p.persist_n,
+        p.settle_sec,
+        p.lose_sec,
+        p.lose_theta,
+        p.reanalysis_n,
+        p.settle_n,
+        p.absorb_sec,
+        p.absorb_max * 1000.0,
+        c.fade_sec,
+        c.w,
+        c.h,
+        c.cap
+    )
+}
+
+fn main() {
+    if let Err(e) = real_main() {
+        eprintln!("エラー: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn real_main() -> Result<(), String> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let a = Args::parse(argv);
+    if a.pos.is_empty() || a.has("--help") {
+        eprint!("{USAGE}");
+        return Ok(());
+    }
+    match a.pos[0].as_str() {
+        "score" | "play" => {
+            let cmd = a.pos[0].clone();
+            if a.pos.len() < 3 {
+                return Err(format!("作業フォルダと MV フォルダを指定する\n{USAGE}"));
+            }
+            let work = PathBuf::from(&a.pos[1]);
+            let mvdir = PathBuf::from(&a.pos[2]);
+            let mode = a.get("--mode").unwrap_or("A");
+            let cond = a.get("--cond").ok_or("--cond を指定する")?;
+            let method = a.get("--method").unwrap_or("ABC");
+            let (params, pcfg) = common(&a)?;
+            let mut known = COMMON.to_vec();
+            if cmd == "score" {
+                known.extend(["--intervals", "--fast", "--out-fps", "--tag", "--dump"]);
+            } else {
+                known.extend(["--mute", "--gain-db", "--start", "--exit-after", "--interval", "--latency-ms", "--fullscreen"]);
+            }
+            a.check(&known)?;
+            let inp = data::load(&work, &mvdir, mode, cond, method)?;
+            for n in &inp.notes {
+                eprintln!("注: {n}");
+            }
+            eprintln!("結果 {} 件({})、区間 {}", inp.recs.len(), inp.results_path.display(), inp.truth.segments.len());
+            if cmd == "score" {
+                let intervals = a.get("--intervals").unwrap_or("off,15,30").split(',').map(parse_iv).collect::<Result<Vec<_>, _>>()?;
+                let realtime = !a.has("--fast");
+                let cfg = score::ScoreCfg {
+                    out_fps: a.f("--out-fps", 60.0)?,
+                    realtime,
+                    intervals,
+                    tag: a.get("--tag").unwrap_or(if realtime { "rt" } else { "fast" }).to_string(),
+                    dump: a.has("--dump"),
+                };
+                let mut pcfg = pcfg;
+                pcfg.blocking = !realtime;
+                let out_dir = work.join("sync");
+                std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+                let h = header(&params, &pcfg, method);
+                let md = score::run(&inp, params, pcfg, &cfg, &out_dir, &h)?;
+                println!("{md}");
+            } else {
+                let mut params = params;
+                params.interval = parse_iv(a.get("--interval").unwrap_or("off"))?;
+                let pc = play::PlayCfg {
+                    mute: a.has("--mute"),
+                    gain_db: a.f("--gain-db", -20.0)?,
+                    start: a.f("--start", 0.0)?,
+                    exit_after: a.get("--exit-after").map(|s| s.parse::<f64>()).transpose().map_err(|_| "--exit-after")?,
+                    latency_ms: a.f("--latency-ms", 0.0)?,
+                    nudge_ms: 0.0,
+                    fullscreen: a.has("--fullscreen"),
+                };
+                if pc.gain_db > 0.0 {
+                    return Err("--gain-db は 0 以下にする(音を大きくしない)".into());
+                }
+                eprintln!("{}", header(&params, &pcfg, method));
+                play::run(inp, params, pcfg, pc)?;
+            }
+        }
+        "live" => {
+            let mut known = COMMON.to_vec();
+            known.extend(["--window", "--display", "--list-displays", "--status", "--stale-sec", "--exit-after", "--latency-ms", "--interval", "--from-cmd"]);
+            a.check(&known)?;
+            // 003 の数値で推した設定を live の既定にする(引数で上書きできる)
+            let d = |k: &str, v: f64| a.f(k, v);
+            let (mut params, pcfg) = common(&a)?;
+            params.lose_theta = d("--lose-theta", 5.0)?;
+            params.lose_sec = d("--lose-sec", 3.0)?;
+            params.settle_n = (d("--settle-n", 5.0)? as usize).max(1);
+            params.reanalysis_n = (d("--reanalysis-n", 5.0)? as usize).max(1);
+            params.absorb_sec = d("--absorb-sec", 2.0)?;
+            params.interval = parse_iv(a.get("--interval").unwrap_or("15"))?;
+            let cfg = live::LiveCfg {
+                generic_dir: a.pos.get(1).map(PathBuf::from),
+                window: a.has("--window"),
+                display: a.get("--display").map(|s| s.parse::<usize>()).transpose().map_err(|_| "--display は番号")?,
+                list_displays: a.has("--list-displays"),
+                exit_after: a.get("--exit-after").map(|s| s.parse::<f64>()).transpose().map_err(|_| "--exit-after")?,
+                latency_ms: a.f("--latency-ms", 0.0)?,
+                show_status: a.has("--status"),
+                stale_sec: a.f("--stale-sec", 3.0)?,
+                from_cmd: a.get("--from-cmd").map(|s| s.to_string()),
+            };
+            eprintln!("{}", header(&params, &pcfg, "-"));
+            live::run(params, pcfg, cfg)?;
+        }
+        "feed" => {
+            a.check(&["--mode", "--cond", "--method", "--inject-errors", "--start"])?;
+            if a.pos.len() < 3 {
+                return Err(format!("作業フォルダと MV フォルダを指定する\n{USAGE}"));
+            }
+            let inp = data::load(&PathBuf::from(&a.pos[1]), &PathBuf::from(&a.pos[2]), a.get("--mode").unwrap_or("A"), a.get("--cond").ok_or("--cond を指定する")?, a.get("--method").unwrap_or("ABC"))?;
+            feed(&inp, a.has("--inject-errors"), a.f("--start", 0.0)?);
+        }
+        "bench-seek" => {
+            a.check(&["--n", "--size"])?;
+            let dir = PathBuf::from(a.pos.get(1).ok_or("MV フォルダを指定する")?);
+            let n = a.f("--n", 5.0)? as usize;
+            let (_, pcfg) = common(&a)?;
+            bench_seek(&dir, n, pcfg.w, pcfg.h)?;
+        }
+        other => return Err(format!("知らないコマンド: {other}\n{USAGE}")),
+    }
+    Ok(())
+}
+
+/// 頭出しの速さ: MV ごとに、曲の中のいくつかの位置から起動して最初のフレームが届くまでと、
+/// その後 2 秒分のデコードに実時間で何秒かかるかを測る
+fn bench_seek(dir: &std::path::Path, n: usize, w: u32, h: u32) -> Result<(), String> {
+    let mut vids: Vec<_> = data::find_videos(dir)?.into_iter().collect();
+    vids.sort();
+    println!("| MV | 頭出しの位置 秒 | 最初のフレームまで ms | 最初のフレームの時刻 − 頭出し ms | 続く 2 秒分のデコード ms |");
+    println!("|---|---|---|---|---|");
+    for (name, path) in vids {
+        for i in 0..n {
+            let pos = 5.0 + 150.0 * i as f64 / n.max(1) as f64 + 0.37;
+            let d = decoder::Decoder::spawn(&path, pos, w, h, 200, 1)?;
+            let t0 = d.spawned;
+            d.wait_until(|st| !st.q.is_empty(), std::time::Duration::from_secs(20));
+            let first = t0.elapsed().as_secs_f64();
+            let first_pts = d.with(|st| st.q.front().map(|f| f.pts)).unwrap_or(f64::NAN);
+            d.wait_until(|st| st.q.back().map(|f| f.pts >= first_pts + 2.0).unwrap_or(false), std::time::Duration::from_secs(20));
+            let two = t0.elapsed().as_secs_f64() - first;
+            let short: String = name.chars().take(20).collect();
+            println!("| {} | {:.2} | {:.0} | {:.1} | {:.0} |", short, pos, first * 1000.0, (first_pts - pos) * 1000.0, two * 1000.0);
+        }
+    }
+    Ok(())
+}
+
+/// results/*.jsonl を live の入力の形(epoch と file つき)にして、実時間の速さで標準出力に流す。
+/// --inject-errors:壊れた行(約 20 秒ごと)、存在しないファイルの曲(100〜103 秒)、6 秒の途絶(200〜206 秒)を混ぜる
+fn feed(inp: &data::Inputs, inject: bool, start: f64) {
+    use std::io::Write;
+    let t_first = start;
+    let e0 = live::epoch_now();
+    let w0 = std::time::Instant::now();
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    let mut n = 0u64;
+    for r in inp.recs.iter().filter(|r| r.t >= start) {
+        let wait = (r.t - t_first) - w0.elapsed().as_secs_f64();
+        if wait > 0.0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(wait));
+        }
+        n += 1;
+        if inject && (200.0..206.0).contains(&r.t) {
+            continue;
+        }
+        let epoch = e0 + (r.t - t_first);
+        let mut cands: Vec<serde_json::Value> = r
+            .cands
+            .iter()
+            .map(|c| {
+                let name = inp.song_name(c.song).unwrap_or("?").to_string();
+                let file = inp.mv.get(&name).map(|p| p.display().to_string()).unwrap_or_default();
+                serde_json::json!({"song": name, "file": file, "pos": c.pos, "speed": c.speed, "conf": c.conf})
+            })
+            .collect();
+        if inject && (100.0..103.5).contains(&r.t) {
+            cands.insert(0, serde_json::json!({"song": "missing", "file": "C:\\nonexistent\\missing.mp4", "pos": 10.0 + (r.t - 100.0), "speed": 1.0, "conf": 99.0}));
+        }
+        let line = serde_json::json!({"t": r.t, "epoch": epoch, "cands": cands}).to_string();
+        let ok = if inject && n % 40 == 0 {
+            writeln!(out, "{{\"t\": {}, \"epoch\": broken", r.t).and_then(|_| writeln!(out, "{line}"))
+        } else {
+            writeln!(out, "{line}")
+        };
+        if ok.and_then(|_| out.flush()).is_err() {
+            return; // 受け手が終わった
+        }
+    }
+}
