@@ -1,0 +1,64 @@
+//! 裏の処理(エンジンとの接続、照合データ作成など)から UI へ届く知らせ。
+use crate::protocol::Incoming;
+use iced::futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
+use iced::Subscription;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Conn {
+    /// エンジンを起動している
+    Starting,
+    /// つなごうとしている
+    Connecting,
+    Connected,
+    /// エンジンが終わった(終了コードと、ログの最後)
+    Exited(String),
+    /// 実行ファイルが見つからない・起動できない
+    Failed(String),
+    /// 利用者が止めた
+    Stopped,
+}
+
+#[derive(Debug, Clone)]
+pub enum LibEvent {
+    Started { total: usize },
+    Item { file: String, status: String, error: Option<String> },
+    Finished { ok: bool, message: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum Bg {
+    Tick,
+    Conn(Conn),
+    Line(Incoming),
+    EnginePort(u16, u16),
+    Library(LibEvent),
+    Devices(Vec<String>),
+    Picked { purpose: String, paths: Vec<PathBuf> },
+    Thumb { file: String, w: u32, h: u32, rgba: Vec<u8> },
+    Preview { w: u32, h: u32, rgba: Vec<u8> },
+}
+
+static TX: OnceLock<UnboundedSender<Bg>> = OnceLock::new();
+static RX: Mutex<Option<UnboundedReceiver<Bg>>> = Mutex::new(None);
+
+pub fn init() {
+    let (tx, rx) = unbounded();
+    let _ = TX.set(tx);
+    *RX.lock().unwrap() = Some(rx);
+}
+
+pub fn send(ev: Bg) {
+    if let Some(tx) = TX.get() {
+        let _ = tx.unbounded_send(ev);
+    }
+}
+
+fn stream() -> UnboundedReceiver<Bg> {
+    RX.lock().unwrap().take().unwrap_or_else(|| unbounded().1)
+}
+
+pub fn subscription() -> Subscription<Bg> {
+    Subscription::run(stream)
+}

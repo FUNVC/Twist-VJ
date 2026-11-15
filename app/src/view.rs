@@ -1,0 +1,820 @@
+//! 画面。ui-kit に部品が出来たら差し替える(いまは app の中の仮の部品)。
+use crate::bg::Conn;
+use crate::tokens::{color as c, dim, text as ts};
+use crate::{file_stem, App, Msg};
+use iced::widget::{column, container, image, mouse_area, pick_list, row, scrollable, slider, space, stack, text, text_input};
+use iced::{border, Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Theme, Vector};
+
+pub const UI_FONT: Font = ui_kit::font::UI;
+pub const MONO: Font = ui_kit::font::MONO;
+const BOLD: Font = Font { weight: iced::font::Weight::Bold, ..UI_FONT };
+const MONO_BOLD: Font = Font { weight: iced::font::Weight::Bold, ..MONO };
+
+type El<'a> = Element<'a, Msg>;
+
+pub fn theme() -> Theme {
+    ui_kit::theme()
+}
+
+fn t<'a>(s: impl text::IntoFragment<'a>, size: f32, col: Color) -> text::Text<'a> {
+    text(s).size(size).color(col)
+}
+fn mono<'a>(s: impl text::IntoFragment<'a>, size: f32, col: Color) -> text::Text<'a> {
+    text(s).size(size).color(col).font(MONO)
+}
+
+fn boxed(bg: Color, border_col: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border { color: border_col, width: if border_col.a > 0.0 { 1.0 } else { 0.0 }, radius: radius.into() },
+        ..Default::default()
+    }
+}
+
+fn glow(bg: Color, border_col: Color, radius: f32, glow_col: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border { color: border_col, width: 2.0, radius: radius.into() },
+        shadow: Shadow { color: glow_col.scale_alpha(0.5), offset: Vector::ZERO, blur_radius: 10.0 },
+        ..Default::default()
+    }
+}
+
+fn panel<'a>(content: impl Into<El<'a>>) -> container::Container<'a, Msg> {
+    container(content).style(boxed(c::BACKGROUND_PANEL, c::BORDER_SUBTLE, dim::RADIUS_PANEL))
+}
+
+fn keycap<'a>(k: &'a str, emph: bool) -> El<'a> {
+    container(mono(k, ts::CAPTION, if emph { c::CUE_DEFAULT } else { c::TEXT_SECONDARY }))
+        .padding([1, 6])
+        .height(dim::SIZE_KEYCAP)
+        .align_y(Alignment::Center)
+        .style(boxed(if emph { c::CUE_MUTED } else { c::BACKGROUND_RAISED }, if emph { c::CUE_DEFAULT } else { c::BORDER_DEFAULT }, dim::RADIUS_INNER))
+        .into()
+}
+
+/// キーが見えるボタン。押した瞬間に効く。使えないときも消さずに薄く残す
+fn key_button<'a>(key: &'a str, label: &'a str, msg: Option<Msg>, emph: bool, flash: bool, h: f32) -> El<'a> {
+    let enabled = msg.is_some();
+    let fg = if enabled { c::TEXT_PRIMARY } else { c::TEXT_DISABLED };
+    let bg = if flash { c::CUE_MUTED } else if emph { c::ACCENT_MUTED } else { c::BACKGROUND_RAISED };
+    let bd = if flash || emph { c::CUE_DEFAULT } else { c::BORDER_DEFAULT };
+    let inner = container(row![keycap(key, emph), t(label, ts::LABEL, fg).font(BOLD)].spacing(8).align_y(Alignment::Center))
+        .padding([0, 10])
+        .height(h)
+        .align_y(Alignment::Center)
+        .style(boxed(bg, bd, dim::RADIUS_ELEMENT));
+    let m = mouse_area(inner).interaction(if enabled { iced::mouse::Interaction::Pointer } else { iced::mouse::Interaction::NotAllowed });
+    match msg {
+        Some(msg) => m.on_press(msg).into(),
+        None => m.into(),
+    }
+}
+
+fn small_button<'a>(label: impl text::IntoFragment<'a>, msg: Msg) -> El<'a> {
+    mouse_area(
+        container(t(label, ts::LABEL, c::TEXT_PRIMARY))
+            .padding([0, 10])
+            .height(dim::SIZE_CONTROL_SM)
+            .align_y(Alignment::Center)
+            .style(boxed(c::BACKGROUND_RAISED, c::BORDER_DEFAULT, dim::RADIUS_ELEMENT)),
+    )
+    .on_press(msg)
+    .interaction(iced::mouse::Interaction::Pointer)
+    .into()
+}
+
+/// 2択の切り替え。両方の言葉を常に見せる
+fn segmented<'a>(opts: &[(&'a str, Msg, bool)], enabled: bool) -> El<'a> {
+    let mut r = row![].spacing(2);
+    for (label, msg, sel) in opts {
+        let col = if !enabled { c::TEXT_DISABLED } else if *sel { c::TEXT_PRIMARY } else { c::TEXT_TERTIARY };
+        let seg = container(t(*label, ts::CAPTION, col).font(if *sel { BOLD } else { UI_FONT }))
+            .padding([0, 8])
+            .height(22)
+            .align_y(Alignment::Center)
+            .style(boxed(if *sel { c::ACCENT_MUTED } else { Color::TRANSPARENT }, if *sel { c::ACCENT_DEFAULT.scale_alpha(0.6) } else { Color::TRANSPARENT }, dim::RADIUS_INNER));
+        let m = mouse_area(seg).interaction(iced::mouse::Interaction::Pointer);
+        r = r.push(if enabled { m.on_press(msg.clone()) } else { m });
+    }
+    container(r).padding(1).style(boxed(c::BACKGROUND_SURFACE, c::BORDER_DEFAULT, dim::RADIUS_ELEMENT)).into()
+}
+
+fn fmt_time(s: f64) -> String {
+    let s = s.max(0.0).round() as i64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn state_badge<'a>(state: &str) -> El<'a> {
+    let (label, fg, bg) = match state {
+        "listening" => ("◌ 待機", c::STATE_LISTENING, c::STATE_LISTENING_MUTED),
+        "checking" => ("◔ 確かめ中", c::STATE_PENDING, c::STATE_LISTENING_MUTED),
+        "pending" => ("◆ 確認待ち", c::STATE_PENDING, c::STATE_PENDING_MUTED),
+        "locked" => ("● ロック中", c::STATE_LOCKED, c::STATE_LOCKED_MUTED),
+        "releasing" => ("◐ 解除中", c::STATE_RELEASING, c::STATE_RELEASING_MUTED),
+        "" => ("— 未接続", c::TEXT_DISABLED, c::BACKGROUND_RAISED),
+        _ => ("? 不明", c::TEXT_SECONDARY, c::BACKGROUND_RAISED),
+    };
+    container(t(label, ts::LABEL, fg).font(BOLD)).padding([2, 8]).style(boxed(bg, fg.scale_alpha(0.5), dim::RADIUS_INNER)).into()
+}
+
+fn bar<'a>(frac: f32, fg: Color, h: f32) -> El<'a> {
+    let frac = frac.clamp(0.0, 1.0);
+    let fill: El<'a> = if frac > 0.001 {
+        container(space()).width(Length::FillPortion(((frac * 1000.0) as u16).max(1))).height(h).style(boxed(fg, Color::TRANSPARENT, h / 2.0)).into()
+    } else {
+        space().width(0).into()
+    };
+    let rest: El<'a> = if frac < 0.999 { space().width(Length::FillPortion((((1.0 - frac) * 1000.0) as u16).max(1))).into() } else { space().width(0).into() };
+    container(row![fill, rest]).width(Length::Fill).height(h).style(boxed(c::METER_TRACK, Color::TRANSPARENT, h / 2.0)).into()
+}
+
+/// 入力レベル:20 セグメント
+fn level_meter<'a>(db: Option<f64>, alive: bool) -> El<'a> {
+    let db = db.unwrap_or(-90.0);
+    let lit = (((db + 60.0) / 60.0) * 20.0).round().clamp(0.0, 20.0) as usize;
+    let mut r = row![].spacing(2);
+    for i in 0..20 {
+        let col = if i >= lit { c::METER_TRACK } else if i < 14 { c::METER_OK } else if i < 17 { c::METER_HOT } else { c::METER_CLIP };
+        r = r.push(container(space()).width(4).height(14).style(boxed(col, Color::TRANSPARENT, 1.0)));
+    }
+    let (label, col) = if !alive {
+        ("照合なし", c::DANGER_DEFAULT)
+    } else if db < -55.0 {
+        ("無音", c::WARNING_DEFAULT)
+    } else if db > -1.0 {
+        ("過大", c::DANGER_DEFAULT)
+    } else {
+        ("", c::TEXT_SECONDARY)
+    };
+    row![
+        t("MIC", ts::OVERLINE, c::TEXT_TERTIARY).font(BOLD),
+        r,
+        mono(if db <= -89.0 { "  — dB".to_string() } else { format!("{:>4.0} dB", db) }, ts::CAPTION, c::TEXT_SECONDARY),
+        t(label, ts::CAPTION, col).font(BOLD)
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn conf_meter<'a>(conf: Option<f64>) -> El<'a> {
+    let v = conf.unwrap_or(0.0);
+    let (n, col, word) = if v >= 60.0 { (5, c::METER_OK, "高") } else if v >= 40.0 { (4, c::METER_OK, "高") } else if v >= 25.0 { (3, c::METER_HOT, "中") } else if v > 0.0 { (1, c::METER_CLIP, "低") } else { (0, c::METER_TRACK, "—") };
+    let mut r = row![].spacing(2).align_y(Alignment::End);
+    for i in 0..5 {
+        r = r.push(container(space()).width(4).height(6.0 + 2.0 * i as f32).style(boxed(if i < n { col } else { c::METER_TRACK }, Color::TRANSPARENT, 1.0)));
+    }
+    row![r, t(format!("確信度 {word}"), ts::CAPTION, c::TEXT_SECONDARY)].spacing(6).align_y(Alignment::Center).into()
+}
+
+pub fn view(app: &App) -> El<'_> {
+    let top = topbar(app);
+    let left: El = if app.first_run() { onboarding(app) } else { layers(app) };
+    let side_w = if app.win_width < 1500.0 { dim::SIZE_SIDE_COLUMN_MIN } else { dim::SIZE_SIDE_COLUMN };
+    // 設定パネルは右の列に開く(画面全体を覆わない。自動照合パネルは見えたまま)
+    let right = if app.settings_open {
+        column![settings(app), match_panel(app)].spacing(8).width(side_w)
+    } else {
+        column![preview(app), match_panel(app), library(app)].spacing(8).width(side_w)
+    };
+    let mut main = row![container(left).width(Length::Fill).height(Length::Fill)].spacing(8);
+    main = main.push(scrollable(right).height(Length::Fill));
+    let bottom: El = if app.closing { close_bar() } else { keyhints(app) };
+    let mut body = column![top].spacing(0);
+    if let Some(b) = alert_strip(app) {
+        body = body.push(b);
+    }
+    body = body.push(container(main).padding(8).height(Length::Fill)).push(bottom);
+    container(body).width(Length::Fill).height(Length::Fill).style(boxed(c::BACKGROUND_APP, Color::TRANSPARENT, 0.0)).into()
+}
+
+fn topbar(app: &App) -> El<'_> {
+    let name = text_input("セット名", &app.set.name).on_input(Msg::SetName).size(ts::HEADING).font(BOLD).width(180).padding([2, 6]).style(|th: &Theme, st| {
+        let mut s = text_input::default(th, st);
+        s.background = Background::Color(Color::TRANSPARENT);
+        s.border = Border { color: Color::TRANSPARENT, width: 0.0, radius: 4.0.into() };
+        s.value = c::TEXT_PRIMARY;
+        s
+    });
+    let saved = if app.dirty { t("● 未保存", ts::CAPTION, c::WARNING_DEFAULT) } else { t("保存済み", ts::CAPTION, c::TEXT_TERTIARY) };
+    let (meter, out): (El, El) = match &app.st {
+        Some(s) => {
+            let o = &s.output;
+            let disp = o.display.map(|d| format!("ディスプレイ {}", d)).unwrap_or_else(|| "出力先なし".into());
+            let fps = o.fps.map(|f| format!("{:.0} fps", f)).unwrap_or_default();
+            let ok = o.display.is_some() && o.width > 0;
+            let badge = if ok {
+                container(mono(format!("● 出力中 {fps}"), ts::CAPTION, c::SUCCESS_DEFAULT)).padding([2, 6]).style(boxed(c::SUCCESS_MUTED, Color::TRANSPARENT, 4.0))
+            } else {
+                container(mono("✕ 出力なし", ts::CAPTION, c::DANGER_DEFAULT)).padding([2, 6]).style(boxed(c::DANGER_MUTED, Color::TRANSPARENT, 4.0))
+            };
+            let fsw = if o.fullscreen { "全画面" } else { "窓" };
+            (
+                level_meter(s.matcher.level_db, s.matcher.alive),
+                row![t("▭", ts::BODY, c::TEXT_SECONDARY), t(format!("{disp} · {}×{} · {fsw}", o.width, o.height), ts::CAPTION, c::TEXT_SECONDARY), badge].spacing(8).align_y(Alignment::Center).into(),
+            )
+        }
+        None => (level_meter(None, true), t("出力: —", ts::CAPTION, c::TEXT_DISABLED).into()),
+    };
+    let (conn_label, conn_col) = match &app.conn {
+        Conn::Connected if app.st.is_some() => ("エンジン接続中", c::SUCCESS_DEFAULT),
+        Conn::Connected => ("エンジン応答待ち", c::WARNING_DEFAULT),
+        Conn::Starting => ("エンジン起動中…", c::WARNING_DEFAULT),
+        Conn::Connecting => ("エンジンへ接続中…", c::WARNING_DEFAULT),
+        Conn::Exited(_) => ("エンジン終了 → 起動し直し中", c::DANGER_DEFAULT),
+        Conn::Failed(_) => ("エンジン起動できず", c::DANGER_DEFAULT),
+        Conn::Stopped => ("エンジン停止中", c::TEXT_TERTIARY),
+    };
+    let fake = if app.args.fake { t("偽のエンジン", ts::CAPTION, c::WARNING_DEFAULT) } else { t("", ts::CAPTION, c::TEXT_TERTIARY) };
+    let bar = row![
+        name,
+        saved,
+        sep(),
+        meter,
+        sep(),
+        out,
+        space().width(Length::Fill),
+        fake,
+        t(format!("● {conn_label}"), ts::CAPTION, conn_col),
+        key_button("F2", "設定", Some(Msg::ToggleSettings), app.settings_open, false, 28.0),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    container(bar).padding([0, 12]).height(dim::SIZE_TOPBAR).align_y(Alignment::Center).width(Length::Fill).style(boxed(c::BACKGROUND_PANEL, c::BORDER_SUBTLE, 0.0)).into()
+}
+
+fn sep<'a>() -> El<'a> {
+    container(space()).width(1).height(18).style(boxed(c::BORDER_DEFAULT, Color::TRANSPARENT, 0.0)).into()
+}
+
+fn alert_strip(app: &App) -> Option<El<'_>> {
+    let mut items: Vec<(String, Color, Color)> = vec![];
+    if let Some((e, _)) = &app.error {
+        items.push((format!("⚠ {e}"), c::DANGER_DEFAULT, c::DANGER_MUTED));
+    }
+    if let Some(s) = &app.st {
+        if !s.matcher.alive {
+            items.push(("⚠ 照合の側から行が届いていません(音声入力・照合データを確かめる。映像は汎用素材で続きます)".into(), c::DANGER_DEFAULT, c::DANGER_MUTED));
+        } else if s.matcher.level_db.is_some_and(|d| d < -55.0) {
+            items.push(("🎤 マイクから音が入っていません(入力デバイス・ケーブル・ゲインを確かめる)".into(), c::WARNING_DEFAULT, c::WARNING_MUTED));
+        }
+        if s.output.display.is_none() {
+            items.push(("▭ 出力先のディスプレイがありません(F2 → 出力先を選ぶ)".into(), c::DANGER_DEFAULT, c::DANGER_MUTED));
+        }
+        if let Some(f) = &s.mat.file {
+            if !app.args.fake && !std::path::Path::new(f).is_file() {
+                items.push((format!("✕ MV のファイルが見つかりません: {f}"), c::DANGER_DEFAULT, c::DANGER_MUTED));
+            }
+        }
+    }
+    if app.lib.building {
+        items.push((format!("⟳ 照合データを作っています {} / {}(映像はそのまま)", app.lib.done(), app.lib.total), c::CUE_DEFAULT, c::CUE_MUTED));
+    }
+    if let Some((n, _)) = &app.notice {
+        items.push((n.clone(), c::TEXT_ACCENT, c::ACCENT_SUBTLE));
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let mut col = column![].spacing(2);
+    for (s, fg, bg) in items {
+        col = col.push(container(t(s, ts::LABEL, fg)).padding([4, 12]).width(Length::Fill).style(boxed(bg, Color::TRANSPARENT, 0.0)));
+    }
+    Some(col.into())
+}
+
+fn keyhints(app: &App) -> El<'_> {
+    let pending = app.match_state() == "pending";
+    let fl = |k: &str| app.key_flash.as_ref().is_some_and(|(kk, t)| *kk == k && t.elapsed().as_millis() < 200);
+    let hint = |k: &'static str, label: &'static str, emph: bool| -> El<'static> {
+        row![keycap(k, emph), t(label, ts::CAPTION, if emph { c::CUE_DEFAULT } else { c::TEXT_SECONDARY })].spacing(6).align_y(Alignment::Center).into()
+    };
+    let mut r = row![].spacing(16).align_y(Alignment::Center);
+    if pending {
+        r = r.push(hint("Enter", "確定", true)).push(hint("Esc", "却下", true));
+    }
+    r = r
+        .push(hint("Space", "ホバー中のクリップを起動", false))
+        .push(hint("S", "ホバー中のレイヤーを停止", fl("S")))
+        .push(hint("R", "再ロック", fl("R")))
+        .push(hint("[ ]", "ナッジ −/+(Shift で 1ms)", fl("[") || fl("]")))
+        .push(hint("\\", "ナッジを 0 に", false))
+        .push(hint("Del", "MVを下げる", fl("Del")))
+        .push(hint("↑ ↓", "遅延補正", false))
+        .push(hint("I", "再解析の間隔", false))
+        .push(hint("M", "切り替えモード", false))
+        .push(hint("F2", "設定", false));
+    let target = match (&app.hover_layer, &app.hover_clip) {
+        (_, Some((l, i))) => {
+            let ln = app.set_layer(l).map(|x| x.name.clone()).unwrap_or_default();
+            let cn = app.set_layer(l).and_then(|x| x.clips.get(*i)).map(|c| file_stem(&c.file)).unwrap_or_default();
+            format!("{ln} › {cn}")
+        }
+        (Some(l), None) => app.set_layer(l).map(|x| x.name.clone()).unwrap_or_default(),
+        _ => "—".into(),
+    };
+    r = r.push(space().width(Length::Fill)).push(t("キーの対象:", ts::CAPTION, c::TEXT_TERTIARY)).push(t(target, ts::CAPTION, c::FOCUS_HOVER_TARGET).font(BOLD));
+    container(r).padding([0, 12]).height(dim::SIZE_KEYHINT_BAR).align_y(Alignment::Center).width(Length::Fill).style(boxed(c::BACKGROUND_PANEL, c::BORDER_SUBTLE, 0.0)).into()
+}
+
+fn close_bar<'a>() -> El<'a> {
+    let r = row![
+        t("画面を閉じます。映像(エンジン)はどうしますか?", ts::BODY, c::TEXT_PRIMARY).font(BOLD),
+        space().width(Length::Fill),
+        key_button("Enter", "映像を続けたまま閉じる", Some(Msg::CloseKeepEngine), true, false, 28.0),
+        small_button("映像も止めて閉じる", Msg::CloseStopEngine),
+        key_button("Esc", "やめる", Some(Msg::CloseCancel), false, false, 28.0),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    container(r).padding([0, 12]).height(48).align_y(Alignment::Center).width(Length::Fill).style(glow(c::WARNING_MUTED, c::WARNING_DEFAULT, 0.0, c::WARNING_DEFAULT)).into()
+}
+
+// ───────── C 出力プレビュー ─────────
+
+fn preview(app: &App) -> El<'_> {
+    let header = row![
+        t("出力プレビュー", ts::OVERLINE, c::TEXT_SECONDARY).font(BOLD),
+        space().width(Length::Fill),
+        mono(app.st.as_ref().map(|s| format!("{}×{} · {}", s.output.width, s.output.height, s.output.fps.map(|f| format!("{f:.0} fps")).unwrap_or("—".into()))).unwrap_or_default(), ts::CAPTION, c::TEXT_TERTIARY)
+    ];
+    let w = (if app.win_width < 1500.0 { dim::SIZE_SIDE_COLUMN_MIN } else { dim::SIZE_SIDE_COLUMN }) - 26.0;
+    let h = w * 9.0 / 16.0;
+    let inner: El = if let Some(p) = &app.preview {
+        image(p.clone()).width(w).height(h).into()
+    } else {
+        // プレビューの口(段階3)がまだないときは、いま出ているはずのものを文字とサムネで示す
+        let st = app.match_state();
+        let auto_thumb = app.st.as_ref().and_then(|s| s.mat.file.as_ref()).and_then(|f| app.thumbs.get(f));
+        let msg = match (&app.st, st) {
+            (None, _) => "エンジン未接続".to_string(),
+            (Some(s), "locked") | (Some(s), "releasing") => format!("MV: {}", s.mat.song.clone().unwrap_or_default()),
+            (Some(s), _) => {
+                let g: Vec<String> = s.layers.iter().filter(|l| l.kind != "auto" && l.file.is_some() && l.link_factor > 0.0 && l.opacity > 0.0).map(|l| format!("{}: {}", l.name, file_stem(l.file.as_deref().unwrap_or("")))).collect();
+                if g.is_empty() { "黒(何も出ていない)".into() } else { g.join(" / ") }
+            }
+        };
+        let label = column![t(msg, ts::BODY, c::TEXT_SECONDARY), t("プレビュー映像を待っています", ts::CAPTION, c::TEXT_DISABLED)].spacing(4).align_x(Alignment::Center);
+        match auto_thumb {
+            Some(th) => stack![image(th.clone()).width(w).height(h).opacity(0.85_f32), container(label).center(Length::Fill)].into(),
+            None => container(label).center(Length::Fill).into(),
+        }
+    };
+    panel(column![header, container(inner).width(w).height(h).style(boxed(c::BACKGROUND_MONITOR, c::BORDER_DEFAULT, 4.0))].spacing(8)).padding(12).into()
+}
+
+// ───────── D 自動照合パネル ─────────
+
+fn match_panel(app: &App) -> El<'_> {
+    let st = app.st.as_ref();
+    let m = st.map(|s| &s.mat);
+    let state = app.match_state().to_string();
+    let mode = m.and_then(|m| m.mode.clone()).unwrap_or_else(|| app.cfg.mode.clone());
+    let connected = app.connected();
+    let header = row![
+        t("自動照合", ts::OVERLINE, c::TEXT_SECONDARY).font(BOLD),
+        space().width(Length::Fill),
+        keycap("M", false),
+        segmented(&[("自動", Msg::SetMode("auto".into()), mode != "confirm"), ("確認待ち", Msg::SetMode("confirm".into()), mode == "confirm")], connected),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let song = m.and_then(|m| m.song.clone());
+    let (title, sub) = match state.as_str() {
+        "locked" => (song.clone().unwrap_or_default(), "MVを音に合わせて再生中".to_string()),
+        "checking" => (song.clone().unwrap_or_else(|| "…".into()), "見つけた曲を確かめています".into()),
+        "pending" => (song.clone().unwrap_or_default(), "確定(Enter)で出す / 却下(Esc)".into()),
+        "releasing" => (song.clone().unwrap_or_default(), format!("汎用素材に戻っています{}", m.and_then(|m| m.fade_left).map(|f| format!("(あと {f:.1} 秒)")).unwrap_or_default())),
+        "listening" => ("聴いています".into(), "ライブラリの曲は鳴っていません。汎用素材を流しています".into()),
+        _ => ("エンジン未接続".into(), match &app.conn { Conn::Exited(e) | Conn::Failed(e) => e.clone(), _ => "接続を待っています(映像側は動き続けます)".into() }),
+    };
+    let thumb_w = 192.0;
+    let thumb: El = match m.and_then(|m| m.file.as_ref()).and_then(|f| app.thumbs.get(f)) {
+        Some(h) => image(h.clone()).width(thumb_w).height(108).opacity(if state == "releasing" { 0.4_f32 } else { 1.0 }).into(),
+        None => {
+            let pulse = if state == "listening" { 0.5 + 0.5 * ((app.started.elapsed().as_millis() % 1600) as f32 / 1600.0 * std::f32::consts::TAU).sin() } else { 1.0 };
+            let col = match state.as_str() { "locked" => c::STATE_LOCKED, "pending" => c::STATE_PENDING, _ => c::STATE_LISTENING };
+            container(t(match state.as_str() { "locked" => "♪", "listening" => "◌", "pending" => "◆", "releasing" => "◐", _ => "—" }, 36.0, col.scale_alpha(0.4 + 0.6 * pulse)))
+                .center(Length::Fixed(thumb_w))
+                .height(108)
+                .style(boxed(c::BACKGROUND_SURFACE, c::BORDER_DEFAULT, 6.0))
+                .into()
+        }
+    };
+    let hero = row![thumb, column![state_badge(&state), t(title, ts::TITLE, c::TEXT_PRIMARY).font(BOLD), t(sub, ts::CAPTION, c::TEXT_SECONDARY)].spacing(6)].spacing(12);
+
+    let mut body = column![header, hero].spacing(12);
+
+    if let Some(m) = m.filter(|_| matches!(state.as_str(), "locked" | "releasing" | "pending" | "checking")) {
+        let pos = m.pos.unwrap_or(0.0);
+        let dur = m.duration.unwrap_or(0.0);
+        let left = (dur - pos).max(0.0);
+        if dur > 0.0 && state != "pending" {
+            let warn = left < 20.0;
+            body = body.push(bar((pos / dur) as f32, if state == "releasing" { c::STATE_RELEASING } else { c::ACCENT_DEFAULT }, dim::SIZE_METER_HEIGHT));
+            body = body.push(
+                row![
+                    mono(format!("{} / {}", fmt_time(pos), fmt_time(dur)), ts::MONO_VALUE, c::TEXT_SECONDARY),
+                    space().width(Length::Fill),
+                    t("MV残り", ts::CAPTION, c::TEXT_SECONDARY),
+                    mono(fmt_time(left), ts::MONO_METER, if warn { c::WARNING_DEFAULT } else { c::TEXT_PRIMARY }).font(MONO_BOLD)
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        let speed = m.speed.map(|s| format!("{:+.1}%", (s - 1.0) * 100.0)).unwrap_or("—".into());
+        let nudge = m.nudge_ms.unwrap_or(0.0);
+        let stat = |label: &'static str, v: El<'static>| -> El<'static> { column![t(label, ts::CAPTION, c::TEXT_TERTIARY), v].spacing(2).into() };
+        let mut details = row![
+            stat("速度", mono(speed, ts::MONO_VALUE, c::TEXT_PRIMARY).into()),
+            stat("確信度", conf_meter(m.conf)),
+            stat("合わせ直し", mono(m.refined_ago.map(|x| format!("{x:.0}秒前")).unwrap_or("—".into()), ts::MONO_VALUE, c::TEXT_PRIMARY).into()),
+            stat("次の再解析", mono(m.next_refine_in.map(|x| format!("{x:.0}秒後")).unwrap_or("オフ".into()), ts::MONO_VALUE, c::TEXT_PRIMARY).into()),
+            stat("ナッジ", mono(format!("{:+.0} ms", nudge), ts::MONO_VALUE, if nudge.abs() < 0.5 { c::TEXT_DISABLED } else { c::TEXT_ACCENT }).into()),
+        ]
+        .spacing(20);
+        if let Some(k) = m.key_shift.filter(|k| k.abs() > 0.01) {
+            details = details.push(stat("Key Shift", mono(format!("{k:+.0}"), ts::MONO_VALUE, c::TEXT_PRIMARY).into()));
+        }
+        body = body.push(details);
+        if m.correcting == Some(true) {
+            body = body.push(t("⟳ ズレを直しています(速度を少し変えて追いついています)", ts::CAPTION, c::TEXT_TERTIARY));
+        }
+    }
+
+    let fl = |k: &str| app.key_flash.as_ref().is_some_and(|(kk, t)| *kk == k && t.elapsed().as_millis() < 200);
+    let on = |m: Msg| if connected { Some(m) } else { None };
+    let mut ops = column![].spacing(8);
+    if state == "pending" {
+        ops = ops.push(row![key_button("Enter", "確定", on(Msg::Confirm), true, false, 48.0), key_button("Esc", "却下", on(Msg::Reject), false, false, 48.0)].spacing(8));
+    }
+    ops = ops.push(
+        row![
+            key_button("R", "再ロック", on(Msg::Relock).filter(|_| state == "locked"), false, fl("R"), dim::SIZE_CONTROL_MD),
+            key_button("[", "ナッジ −", on(Msg::Nudge(-10)), false, fl("["), dim::SIZE_CONTROL_MD),
+            key_button("]", "ナッジ +", on(Msg::Nudge(10)), false, fl("]"), dim::SIZE_CONTROL_MD),
+            key_button("Del", "MVを下げる", on(Msg::Release).filter(|_| matches!(state.as_str(), "locked" | "checking" | "pending")), false, fl("Del"), dim::SIZE_CONTROL_MD),
+        ]
+        .spacing(8)
+        .wrap()
+        .vertical_spacing(8),
+    );
+    let lat = m.and_then(|m| m.latency_ms).map(|v| v.round() as i32).unwrap_or(app.cfg.latency_ms);
+    let re = m.and_then(|m| m.reanalysis_sec).map(|v| v.round() as u32).unwrap_or(app.cfg.reanalysis_sec);
+    ops = ops.push(
+        row![
+            t("遅延補正", ts::CAPTION, c::TEXT_TERTIARY),
+            small_button("−", Msg::LatencyDelta(-5)),
+            mono(format!("{lat:+} ms"), ts::MONO_VALUE, c::TEXT_PRIMARY),
+            small_button("+", Msg::LatencyDelta(5)),
+            keycap("↑↓", false),
+            space().width(16),
+            t("再解析", ts::CAPTION, c::TEXT_TERTIARY),
+            segmented(
+                &[("オフ", Msg::Reanalysis(0), re == 0), ("15秒", Msg::Reanalysis(15), re == 15), ("30秒", Msg::Reanalysis(30), re == 30)],
+                connected
+            ),
+            keycap("I", false),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .wrap()
+        .vertical_spacing(6),
+    );
+    body = body.push(container(space()).height(1).width(Length::Fill).style(boxed(c::BORDER_SUBTLE, Color::TRANSPARENT, 0.0))).push(ops);
+
+    let style: Box<dyn Fn(&Theme) -> container::Style> = match state.as_str() {
+        "pending" => Box::new(glow(c::STATE_PENDING_MUTED, c::STATE_PENDING, dim::RADIUS_PANEL, c::STATE_PENDING)),
+        "locked" => Box::new(boxed(c::BACKGROUND_PANEL, c::STATE_LOCKED.scale_alpha(0.35), dim::RADIUS_PANEL)),
+        _ => Box::new(boxed(c::BACKGROUND_PANEL, c::BORDER_SUBTLE, dim::RADIUS_PANEL)),
+    };
+    container(body).padding(12).width(Length::Fill).style(move |th| style(th)).into()
+}
+
+// ───────── E ライブラリ ─────────
+
+fn library(app: &App) -> El<'_> {
+    let lib = &app.lib;
+    let total = lib.files.len();
+    let header = mouse_area(
+        row![
+            t(if app.cfg.library_open { "▾" } else { "▸" }, ts::BODY, c::TEXT_SECONDARY),
+            t("ライブラリ", ts::OVERLINE, c::TEXT_SECONDARY).font(BOLD),
+            keycap("L", false),
+            space().width(Length::Fill),
+            mono(format!("{} / {} 済み", lib.done(), total.max(lib.done())), ts::CAPTION, c::TEXT_SECONDARY),
+            if lib.failed() > 0 { t(format!("失敗 {}", lib.failed()), ts::CAPTION, c::DANGER_DEFAULT) } else { t("", ts::CAPTION, c::DANGER_DEFAULT) },
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Msg::ToggleLibrary)
+    .interaction(iced::mouse::Interaction::Pointer);
+    let mut col = column![header].spacing(6);
+    if app.cfg.library_open {
+        col = col.push(t(if app.cfg.mv_dir.is_empty() { "MV のフォルダが未設定(F2 → MV のフォルダ)".to_string() } else { format!("📁 {}", app.cfg.mv_dir) }, ts::CAPTION, c::TEXT_TERTIARY));
+        if lib.building {
+            let frac = if lib.total > 0 { lib.items.len() as f32 / lib.total as f32 } else { 0.0 };
+            col = col.push(bar(frac, c::CUE_DEFAULT, 4.0));
+        }
+        if !lib.message.is_empty() {
+            col = col.push(t(lib.message.clone(), ts::CAPTION, c::TEXT_SECONDARY));
+        }
+        let locked_file = app.st.as_ref().filter(|s| s.mat.state == "locked").and_then(|s| s.mat.file.clone()).map(|f| crate::norm(&f));
+        let mut list = column![].spacing(2);
+        for f in lib.files.iter().take(400) {
+            let it = lib.status_of(f);
+            let is_locked = locked_file.as_deref() == Some(crate::norm(&f.to_string_lossy()).as_str());
+            let (badge, col_b) = if is_locked {
+                ("● ロック中", c::STATE_LOCKED)
+            } else {
+                match it.status.as_str() {
+                    "done" => ("✓ 済み", c::SUCCESS_DEFAULT),
+                    "failed" => ("✕ 失敗", c::DANGER_DEFAULT),
+                    "analyzing" => ("⟳ 解析中", c::CUE_DEFAULT),
+                    _ => ("◌ 未解析", c::TEXT_TERTIARY),
+                }
+            };
+            let mut r = row![t(file_stem(&f.to_string_lossy()), ts::CAPTION, c::TEXT_PRIMARY).width(Length::Fill), t(badge, ts::CAPTION, col_b).font(BOLD)].spacing(8).align_y(Alignment::Center);
+            if let Some(e) = &it.error {
+                r = r.push(t(e.clone(), ts::CAPTION, c::DANGER_DEFAULT));
+            }
+            list = list.push(container(r).padding([4, 8]).style(boxed(if is_locked { c::STATE_LOCKED_MUTED } else { Color::TRANSPARENT }, Color::TRANSPARENT, 4.0)));
+        }
+        col = col.push(scrollable(list).height(Length::Fixed(220.0)));
+    }
+    panel(col).padding(12).width(Length::Fill).into()
+}
+
+// ───────── 設定パネル ─────────
+
+fn settings(app: &App) -> El<'_> {
+    let field = |label: &'static str, v: El<'static>| -> El<'static> { column![t(label, ts::LABEL, c::TEXT_SECONDARY).font(BOLD), v].spacing(6).into() };
+    let path_text = |s: &str| -> El<'static> { t(if s.is_empty() { "(未設定)".to_string() } else { s.to_string() }, ts::CAPTION, c::TEXT_PRIMARY).into() };
+
+    let displays: Vec<String> = if app.displays.is_empty() {
+        (0..4).map(|i| format!("{i}: ディスプレイ {i}")).collect()
+    } else {
+        app.displays.iter().map(|d| format!("{}: {} ({}×{})", d.index, d.name.trim_start_matches("\\\\.\\"), d.width, d.height)).collect()
+    };
+    let sel_disp = displays.iter().find(|d| d.starts_with(&format!("{}:", app.cfg.display))).cloned();
+    let mut devs = vec!["既定の入力".to_string()];
+    devs.extend(app.devices.iter().cloned());
+    let sel_dev = if app.cfg.device.is_empty() { Some(devs[0].clone()) } else { devs.iter().find(|d| d.split(':').next().map(|x| x.trim()) == Some(app.cfg.device.as_str())).cloned().or(Some(format!("{}: (指定)", app.cfg.device))) };
+
+    let col = column![
+        row![t("設定", ts::HEADING, c::TEXT_PRIMARY).font(BOLD), space().width(Length::Fill), key_button("F2", "閉じる", Some(Msg::ToggleSettings), false, false, 24.0)].align_y(Alignment::Center),
+        field("出力先のディスプレイ", pick_list(displays, sel_disp, |s: String| Msg::SetDisplay(s.split(':').next().and_then(|x| x.trim().parse().ok()).unwrap_or(0))).text_size(ts::LABEL).width(Length::Fill).into()),
+        segmented(&[("全画面", Msg::SetFullscreen(true), app.cfg.fullscreen), ("窓", Msg::SetFullscreen(false), !app.cfg.fullscreen)], true),
+        field("音声入力", column![pick_list(devs, sel_dev, Msg::SetDevice).text_size(ts::LABEL).width(Length::Fill), small_button("一覧を取り直す", Msg::RefreshDevices)].spacing(4).into()),
+        field("MV のフォルダ(照合する動画)", column![path_text(&app.cfg.mv_dir), row![small_button("フォルダを選ぶ…", Msg::PickMvDir), small_button("照合データを作り直す", Msg::RebuildLibrary)].spacing(6)].spacing(4).into()),
+        field("汎用素材のフォルダ(MV がないときに流す)", column![path_text(&app.cfg.generic_dir), small_button("フォルダを選ぶ…", Msg::PickGenericDir)].spacing(4).into()),
+        field("遅延補正", row![small_button("−5", Msg::LatencyDelta(-5)), mono(format!("{:+} ms", app.cfg.latency_ms), ts::MONO_VALUE, c::TEXT_PRIMARY), small_button("+5", Msg::LatencyDelta(5)), t("映像を前倒しする量", ts::CAPTION, c::TEXT_TERTIARY)].spacing(6).align_y(Alignment::Center).into()),
+        field("セット", column![
+            t(app.set_path.display().to_string(), ts::CAPTION, c::TEXT_TERTIARY),
+            row![small_button("保存 (Ctrl+S)", Msg::SaveSet), small_button("読み込む…", Msg::LoadSet), small_button("別名で新しく", Msg::NewSet)].spacing(6)
+        ].spacing(4).into()),
+        container(space()).height(1).width(Length::Fill).style(boxed(c::BORDER_SUBTLE, Color::TRANSPARENT, 0.0)),
+        field("エンジン", column![
+            t("音声入力・汎用素材のフォルダは、起動し直すと反映されます", ts::CAPTION, c::TEXT_TERTIARY),
+            row![small_button("適用して起動し直す", Msg::ApplyRestart), small_button("エンジンを止める", Msg::StopEngine)].spacing(6),
+            t(format!("エンジン: {}", app.paths.player.display()), ts::CAPTION, if app.paths.player.is_file() { c::TEXT_TERTIARY } else { c::DANGER_DEFAULT }),
+            t(format!("ログ: {}", crate::config::data_dir().display()), ts::CAPTION, c::TEXT_TERTIARY),
+        ].spacing(4).into()),
+    ]
+    .spacing(16);
+    container(col).padding(16).width(Length::Fill).style(boxed(c::BACKGROUND_OVERLAY, c::BORDER_EMPHASIZED, dim::RADIUS_PANEL)).into()
+}
+
+// ───────── はじめて ─────────
+
+fn onboarding(app: &App) -> El<'_> {
+    let step = |n: &'static str, title: &'static str, desc: &'static str, action: El<'static>| -> El<'static> {
+        row![
+            container(mono(n, ts::HEADING, c::CUE_DEFAULT).font(MONO_BOLD)).center(32).style(boxed(c::CUE_MUTED, c::CUE_DEFAULT, 16.0)),
+            column![t(title, ts::HEADING, c::TEXT_PRIMARY).font(BOLD), t(desc, ts::CAPTION, c::TEXT_SECONDARY), action].spacing(6)
+        ]
+        .spacing(12)
+        .into()
+    };
+    let _ = app;
+    let col = column![
+        t("はじめに", ts::TITLE, c::TEXT_PRIMARY).font(BOLD),
+        t("MV のフォルダを選ぶと、照合データを作って自動で動き始めます。", ts::BODY, c::TEXT_SECONDARY),
+        step("1", "MV のフォルダを選ぶ", "ライブラリの曲の MV が入ったフォルダ。照合データを作ります(1 本あたり数秒)", small_button("フォルダを選ぶ…", Msg::PickMvDir)),
+        step("2", "汎用素材のフォルダを選ぶ(任意)", "MV がない曲の間に流す動画。選ばなければ MV のフォルダを使います", small_button("フォルダを選ぶ…", Msg::PickGenericDir)),
+        step("3", "出力先と音声入力を選ぶ", "F2 の設定パネルで。あとから変えられます", key_button("F2", "設定を開く", Some(Msg::ToggleSettings), false, false, 28.0)),
+    ]
+    .spacing(20)
+    .max_width(640);
+    panel(container(col).center(Length::Fill)).width(Length::Fill).height(Length::Fill).into()
+}
+
+// ───────── B レイヤースタック ─────────
+
+fn layers(app: &App) -> El<'_> {
+    let header = row![
+        t("レイヤー", ts::OVERLINE, c::TEXT_SECONDARY).font(BOLD),
+        t("上の行ほど手前に重なる", ts::CAPTION, c::TEXT_TERTIARY),
+        space().width(Length::Fill),
+        small_button("+ レイヤーを追加", Msg::AddLayer),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    let mut rows = column![].spacing(8);
+    // 重ね順の逆(上の行が手前)
+    let n = app.set.layers.len();
+    for (i, l) in app.set.layers.iter().enumerate().rev() {
+        rows = rows.push(layer_row(app, l, i, n));
+    }
+    let hint = t("動画ファイルを行にドロップするとクリップになります。クリップは押した瞬間に起動します", ts::CAPTION, c::TEXT_TERTIARY);
+    panel(column![header, scrollable(rows).height(Length::Fill), hint].spacing(12)).padding(12).width(Length::Fill).height(Length::Fill).into()
+}
+
+fn layer_row<'a>(app: &'a App, l: &'a crate::config::SetLayer, idx: usize, n: usize) -> El<'a> {
+    let live = app.layer_state(&l.id);
+    let is_auto = l.id == "auto";
+    let col = c::CLIP_LABELS[l.color % 8];
+    let hovered = app.hover_layer.as_deref() == Some(l.id.as_str());
+    let opacity = app.opacity(&l.id);
+    let link = live.map(|x| x.link.clone()).unwrap_or(l.link.clone());
+    let hidden_by_link = live.is_some_and(|x| x.link_factor < 0.5 && x.kind != "auto" && x.file.is_some());
+    let connected = app.connected();
+    let blend = live.map(|x| x.blend.clone()).unwrap_or(l.blend.clone());
+
+    let thumb_file = live.and_then(|x| x.file.clone());
+    let thumb: El = match thumb_file.as_ref().and_then(|f| app.thumbs.get(f)) {
+        Some(h) => image(h.clone()).width(64).height(36).opacity(if hidden_by_link { 0.3_f32 } else { 1.0 }).into(),
+        None => container(t(if hidden_by_link { "⊘" } else if thumb_file.is_some() { "▶" } else { "空" }, ts::CAPTION, c::TEXT_TERTIARY)).center(Length::Fixed(64.0)).height(36).style(boxed(c::BACKGROUND_SURFACE, c::BORDER_DEFAULT, 4.0)).into(),
+    };
+    let blends = ["normal", "add", "screen", "multiply"].map(String::from).to_vec();
+    let id = l.id.clone();
+    let blend_pick = pick_list(blends, Some(blend), move |b| Msg::Blend(id.clone(), b)).text_size(ts::CAPTION).padding([2, 6]);
+    let id = l.id.clone();
+    let id2 = l.id.clone();
+    let fader = mouse_area(slider(0.0..=1.0, opacity, move |v| Msg::Opacity(id.clone(), v)).step(0.01_f32).shift_step(0.002_f32).default(1.0_f32).width(Length::Fill)).on_double_click(Msg::OpacityReset(id2));
+    let mut strip = column![
+        row![
+            thumb,
+            column![
+                t(l.name.clone(), ts::HEADING, c::TEXT_PRIMARY).font(BOLD),
+                t(
+                    if is_auto { "照合エンジンが入れる(選べません)".to_string() } else if hidden_by_link { "連動で非表示(MV再生中)".into() } else { thumb_file.as_deref().map(file_stem).unwrap_or("何も入っていない".into()) },
+                    ts::CAPTION,
+                    if hidden_by_link { c::STATE_LOCKED } else { c::TEXT_TERTIARY }
+                )
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            blend_pick,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(6);
+    if !is_auto {
+        let a = l.id.clone();
+        let b = l.id.clone();
+        strip = strip.push(
+            row![
+                segmented(&[("常に表示", Msg::Link(a, "always".into()), link == "always"), ("MVがないときだけ", Msg::Link(b, "when_no_match".into()), link == "when_no_match")], true),
+                space().width(Length::Fill),
+                small_button("■ 停止", Msg::StopLayer(l.id.clone())),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+    }
+    let mut ctl = row![t("不透明度", ts::CAPTION, c::TEXT_TERTIARY), fader, mono(format!("{:>3.0}%", opacity * 100.0), ts::CAPTION, if (opacity - 1.0).abs() > 0.001 { c::TEXT_ACCENT } else { c::TEXT_SECONDARY })].spacing(8).align_y(Alignment::Center);
+    if idx + 1 < n {
+        ctl = ctl.push(small_button("▲", Msg::MoveLayer(l.id.clone(), 1)));
+    }
+    if idx > 0 {
+        ctl = ctl.push(small_button("▼", Msg::MoveLayer(l.id.clone(), -1)));
+    }
+    if !is_auto {
+        ctl = ctl.push(small_button("✕", Msg::RemoveLayer(l.id.clone())));
+    }
+    strip = strip.push(ctl);
+
+    let strip_el = row![
+        container(space()).width(4).height(Length::Fill).style(boxed(col, Color::TRANSPARENT, 2.0)),
+        container(strip).padding([8, 10]).width(Length::Fill),
+    ];
+    let strip_box = container(strip_el)
+        .width(dim::SIZE_LAYER_STRIP)
+        .height(Length::Shrink)
+        .style(if hovered { boxed(c::BACKGROUND_RAISED, c::FOCUS_HOVER_TARGET, dim::RADIUS_CONTAINER) } else { boxed(c::BACKGROUND_SURFACE, c::BORDER_SUBTLE, dim::RADIUS_CONTAINER) });
+
+    let right: El = if is_auto { auto_summary(app) } else { clip_grid(app, l, connected, col, hidden_by_link) };
+    let r = row![strip_box, right].spacing(8).height(Length::Shrink);
+    mouse_area(r).on_enter(Msg::HoverLayer(Some(l.id.clone()))).on_exit(Msg::UnhoverLayer(l.id.clone())).into()
+}
+
+fn auto_summary(app: &App) -> El<'_> {
+    let st = app.match_state();
+    let m = app.st.as_ref().map(|s| &s.mat);
+    let song = m.and_then(|m| m.song.clone()).unwrap_or_else(|| match st {
+        "listening" => "聴いています".into(),
+        "" => "エンジン未接続".into(),
+        _ => "…".into(),
+    });
+    let mut col = column![row![state_badge(st), t(song, ts::HEADING, c::TEXT_PRIMARY).font(BOLD)].spacing(10).align_y(Alignment::Center)].spacing(8);
+    if let Some(m) = m {
+        if let (Some(p), Some(d)) = (m.pos, m.duration) {
+            if d > 0.0 {
+                col = col.push(bar((p / d) as f32, c::ACCENT_DEFAULT, 4.0));
+                col = col.push(mono(format!("{} / {}   残り {}   {}", fmt_time(p), fmt_time(d), fmt_time(d - p), m.speed.map(|s| format!("{:+.1}%", (s - 1.0) * 100.0)).unwrap_or_default()), ts::CAPTION, c::TEXT_SECONDARY));
+            }
+        }
+    }
+    let thumb: El = match m.and_then(|m| m.file.as_ref()).and_then(|f| app.thumbs.get(f)) {
+        Some(h) => image(h.clone()).width(144).height(81).into(),
+        None => container(space()).width(144).height(81).style(boxed(c::BACKGROUND_SURFACE, c::BORDER_DEFAULT, 6.0)).into(),
+    };
+    let style = match st {
+        "pending" => glow(c::STATE_PENDING_MUTED, c::STATE_PENDING, dim::RADIUS_CONTAINER, c::STATE_PENDING),
+        _ => glow(c::BACKGROUND_SURFACE, if st == "locked" { c::STATE_LOCKED.scale_alpha(0.3) } else { c::BORDER_SUBTLE }, dim::RADIUS_CONTAINER, Color::TRANSPARENT),
+    };
+    container(row![thumb, col.width(Length::Fill)].spacing(16).align_y(Alignment::Center)).padding(10).width(Length::Fill).height(dim::SIZE_LAYER_ROW).style(style).into()
+}
+
+fn clip_grid<'a>(app: &'a App, l: &'a crate::config::SetLayer, connected: bool, label: Color, dimmed: bool) -> El<'a> {
+    let live_file = app.layer_state(&l.id).and_then(|x| x.file.clone()).map(|f| crate::norm(&f));
+    let live_pos = app.layer_state(&l.id).and_then(|x| Some((x.pos?, x.duration?)));
+    let mut r = row![].spacing(8);
+    for (i, clip) in l.clips.iter().enumerate() {
+        let playing = live_file.as_deref() == Some(crate::norm(&clip.file).as_str());
+        let hovered = app.hover_clip.as_ref() == Some(&(l.id.clone(), i));
+        let flash = app.flash.as_ref().is_some_and(|(fl, fi, t)| *fl == l.id && *fi == i && t.elapsed().as_millis() < 150);
+        let missing = !app.args.fake && !std::path::Path::new(&clip.file).is_file();
+        let thumb: El = match app.thumbs.get(&clip.file) {
+            Some(h) => image(h.clone()).width(dim::SIZE_CLIP_WIDTH).height(dim::SIZE_CLIP_HEIGHT).opacity(if dimmed { 0.4_f32 } else { 1.0 }).into(),
+            None => container(t(if missing { "✕ ファイルがない" } else { "" }, ts::CAPTION, c::DANGER_DEFAULT)).center(Length::Fixed(dim::SIZE_CLIP_WIDTH)).height(dim::SIZE_CLIP_HEIGHT).style(boxed(c::BACKGROUND_RAISED, Color::TRANSPARENT, 4.0)).into(),
+        };
+        let mut over = column![row![
+            if playing { container(t("▶ 再生中", ts::OVERLINE, c::TEXT_ON_ACCENT).font(BOLD)).padding([1, 4]).style(boxed(c::ACCENT_DEFAULT, Color::TRANSPARENT, 3.0)) } else { container(space()) },
+            space().width(Length::Fill),
+            container(mono(format!("{}{:.1}×", if clip.looped { "⟲ " } else { "→ " }, clip.speed), ts::OVERLINE, c::TEXT_PRIMARY)).padding([1, 4]).style(boxed(Color::BLACK.scale_alpha(0.6), Color::TRANSPARENT, 3.0)),
+        ]]
+        .padding(4)
+        .height(dim::SIZE_CLIP_HEIGHT);
+        if playing {
+            if let Some((p, d)) = live_pos {
+                over = over.push(space().height(Length::Fill)).push(bar((p / d.max(0.1)) as f32, c::CUE_DEFAULT, 3.0));
+            }
+        }
+        let tile = column![
+            stack![thumb, over],
+            row![
+                container(space()).width(3).height(12).style(boxed(label, Color::TRANSPARENT, 1.0)),
+                t(file_stem(&clip.file), ts::CAPTION, c::TEXT_PRIMARY).width(Length::Fill),
+            ]
+            .spacing(6)
+            .padding([3, 6])
+            .align_y(Alignment::Center)
+        ];
+        let (bg, bd, w) = if flash {
+            (c::CUE_MUTED, c::CUE_DEFAULT, 2.0)
+        } else if playing {
+            (c::ACCENT_SUBTLE, c::ACCENT_DEFAULT, 2.0)
+        } else if hovered {
+            (c::BACKGROUND_RAISED, c::FOCUS_HOVER_TARGET, 2.0)
+        } else {
+            (c::BACKGROUND_SURFACE, c::BORDER_SUBTLE, 1.0)
+        };
+        let boxed_tile = container(tile).width(dim::SIZE_CLIP_WIDTH + 4.0).padding(1).style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border { color: bd, width: w, radius: dim::RADIUS_ELEMENT.into() },
+            shadow: if flash { Shadow { color: c::CUE_DEFAULT.scale_alpha(0.5), offset: Vector::ZERO, blur_radius: 10.0 } } else { Shadow::default() },
+            ..Default::default()
+        });
+        let lid = l.id.clone();
+        let mut ma = mouse_area(boxed_tile)
+            .on_enter(Msg::HoverClip(Some((l.id.clone(), i))))
+            .on_exit(Msg::UnhoverClip(l.id.clone(), i))
+            .on_right_press(Msg::ToggleClipLoop(lid.clone(), i))
+            .on_middle_press(Msg::RemoveClip(lid.clone(), i))
+            .interaction(iced::mouse::Interaction::Pointer);
+        if connected {
+            ma = ma.on_press(Msg::Trigger(l.id.clone(), i));
+        }
+        r = r.push(ma);
+    }
+    // 空きスロット(押すとファイルを選ぶ。ドロップでも追加)
+    let drop = container(column![t("+", ts::TITLE, c::TEXT_TERTIARY), t("空きスロット", ts::CAPTION, c::TEXT_TERTIARY)].align_x(Alignment::Center).spacing(2))
+        .center(Length::Fixed(dim::SIZE_CLIP_WIDTH))
+        .height(dim::SIZE_CLIP_HEIGHT + 22.0)
+        .style(boxed(Color::TRANSPARENT, c::BORDER_DEFAULT, dim::RADIUS_ELEMENT));
+    r = r.push(mouse_area(drop).on_press(Msg::PickClips(l.id.clone())).interaction(iced::mouse::Interaction::Pointer));
+    container(scrollable(r).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(4).scroller_width(4))))
+        .width(Length::Fill)
+        .padding(Padding::from([4, 0]))
+        .into()
+}
+
+#[allow(dead_code)]
+fn _unused(_: border::Radius) {}
