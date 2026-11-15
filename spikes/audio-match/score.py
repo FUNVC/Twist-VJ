@@ -1,10 +1,12 @@
 """採点。
 
 使い方:
-  python score.py <作業フォルダ> [--theta 10] [--persist 1] [--methods ...]
+  python score.py <作業フォルダ> [--theta 10] [--persist 1] [--methods ...] [--conds ...] [--out scores.md]
 
 照合器の出力(results/*.jsonl)と正解(mixes/<モード>/truth.json)を比べ、表を出す。
-表は標準出力と <作業フォルダ>/scores.md に書く。
+表は標準出力と <作業フォルダ>/<--out>(既定 scores.md)に書く。
+条件は 001 の 3 つ(clean / reverb_noise / bass_dist)に加えて、results/ にある 002 のマイク入力の条件
+(mic_*)も自動で並べる。模擬録音(sim_*、道具の動作確認用)は --conds で名前を書いたときだけ並べる。
 
 判定の決まり(甘くしないため、ここに固定して書く)
 - 出力: 各時点の第 1 候補。確信度 >= theta のときだけ「出した」とみなす。
@@ -35,6 +37,22 @@ CONDS = ["clean", "reverb_noise", "bass_dist"]
 COND_JA = {"clean": "きれい", "reverb_noise": "残響+雑音", "bass_dist": "低音歪み"}
 THETAS = [3, 5, 8, 10, 12, 15, 20, 25, 30, 40]
 EPS = 0.001  # run_match.py は時刻を 1 ms 単位に丸めて書くので、その分だけ区間の終わりを許す
+
+
+def cond_label(co: str) -> str:
+    if co in COND_JA:
+        return COND_JA[co]
+    if co.startswith("sim_"):
+        return f"模擬録音 {co}"  # 道具の動作確認用。マイク入力の結果ではない
+    if co.startswith("mic_"):
+        return f"マイク {co}"
+    return co
+
+
+def discover_conds(work: Path) -> list[str]:
+    """001 の 3 条件 + results/ にあるマイク入力の条件 mic_*(名前順)。模擬録音 sim_* は --conds で指定したときだけ。"""
+    found = {p.name.split("__")[1] for p in (work / "results").glob("*__*__*.jsonl")}
+    return CONDS + sorted(c for c in found if c.startswith("mic_"))
 
 
 def load(work: Path, mode: str, cond: str, method: str):
@@ -156,8 +174,11 @@ def main() -> None:
     ap.add_argument("--persist", type=int, default=1)
     ap.add_argument("--methods", nargs="*", default=["A", "AB", "ABC"])
     ap.add_argument("--modes", nargs="*", default=["A", "B", "C"])
+    ap.add_argument("--conds", nargs="*", help="条件(既定: 001 の 3 条件 + results/ にある mic_*)")
+    ap.add_argument("--out", default="scores.md", help="書き出すファイル名(作業フォルダの中。既定 scores.md)")
     args = ap.parse_args()
     W = args.work
+    conds = args.conds or discover_conds(W)
     lines = []
     P = lines.append
     songs = json.loads((W / "library" / "songs.json").read_text(encoding="utf-8"))
@@ -169,7 +190,7 @@ def main() -> None:
     allres = {}
     for me in args.methods:
         for mo in args.modes:
-            for co in CONDS:
+            for co in conds:
                 truth, recs = load(W, mo, co, me)
                 if recs is None:
                     continue
@@ -180,7 +201,7 @@ def main() -> None:
                     sm = summarize([s for s in ev["segs"] if s["kind"] == k])
                     fe = str(ev["false_events"]) if i == 0 else "〃"
                     wp = str(ev["wrongpos_events"]) if i == 0 else "〃"
-                    P(f"| {me} | {mo} | {k} | {COND_JA[co]} | {sm['n']} | {sm['unlocked']} | {fmt(sm['lock_med'])} | "
+                    P(f"| {me} | {mo} | {k} | {cond_label(co)} | {sm['n']} | {sm['unlocked']} | {fmt(sm['lock_med'])} | "
                       f"{fmt(sm['lock_max'])} | {fmt(sm['lock2_med'])} | {fmt(sm['det_med'])} | {fmt(sm['perr_med_ms'])} | {fmt(sm['perr_p95_ms'])} | "
                       f"{fmt(sm['serr_med_pct'], '{:.3f}')} | {fmt(sm['serr_p95_pct'], '{:.3f}')} | "
                       f"{fmt(sm['sl_med_pct'], '{:.3f}')} | {fmt(sm['sl_max_pct'], '{:.3f}')} | {fe} | {wp} |")
@@ -214,7 +235,7 @@ def main() -> None:
                 ev = evaluate(truth, recs, th, persist)
                 sm = summarize(ev["segs"])
                 cells.append(f"{ev['false_events']} / {fmt(sm['lock_med'])} / {sm['unlocked']}")
-            P(f"| {me} | {mo} | {COND_JA[co]} | " + " | ".join(cells) + " |")
+            P(f"| {me} | {mo} | {cond_label(co)} | " + " | ".join(cells) + " |")
 
     # 処理時間
     P("\n## 処理時間(run_match.py の実測。並列実行中の値なので目安)\n")
@@ -222,16 +243,16 @@ def main() -> None:
     P("|---|---|---|---|---|---|---|---|")
     for me in args.methods:
         for mo in args.modes:
-            for co in CONDS:
+            for co in conds:
                 mp = W / "results" / f"{mo}__{co}__{me}.meta.json"
                 if mp.exists():
                     m = json.loads(mp.read_text())
                     tm = m["timing"]
-                    P(f"| {me} | {mo} | {COND_JA[co]} | {m['n_hyps']} | {m['realtime_factor'] * 100:.1f}% | "
+                    P(f"| {me} | {mo} | {cond_label(co)} | {m['n_hyps']} | {m['realtime_factor'] * 100:.1f}% | "
                       f"{tm['extract']:.1f} | {tm['lookup']:.1f} | {tm['analyze']:.1f} |")
     text = "\n".join(lines)
     print(text)
-    (W / "scores.md").write_text(text + "\n", encoding="utf-8")
+    (W / args.out).write_text(text + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
