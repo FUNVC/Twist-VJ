@@ -5,3 +5,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+ui-kit = { path = "../../crates/ui-kit" }
+iced = { workspace = true }
+png = "0.17"

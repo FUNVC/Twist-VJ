@@ -5,3 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+iced = { workspace = true }
+
+[build-dependencies]
+serde_json = "1.0.154"
