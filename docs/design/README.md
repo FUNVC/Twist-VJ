@@ -14,3 +14,8 @@ Figma:`VJ Design System`(https://www.figma.com/design/GMqxrEMkVW5cvkcWFERlZc/VJ-
 - VJ Archive (MVP外):今は使わない部品
 
 トークンを変えるときは Figma と `tokens.json` の両方を直す。方向性は `docs/product/decisions.md` を参照。
+
+## Figma
+
+- デザインシステムと仮のモック:https://www.figma.com/design/GMqxrEMkVW5cvkcWFERlZc/VJ-Design-System?node-id=2004-2
+- **モックと docs が食い違うときは docs を優先する。** モックはイメージとして扱う(オーナー、2026-11-16)
