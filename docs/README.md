@@ -17,6 +17,8 @@
 | `architecture/repository.md` | リポジトリ構成 |
 | `architecture/adr/` | 設計判断の記録 |
 | `design/ui-brief.md` | Figma でモックを組むための画面仕様 |
-| `design/` | デザインシステム |
+| `design/tokens.json` | デザイントークン(実装の正) |
+| `design/components.md` | コンポーネントの状態と実装の約束 |
+| `design/mock-report.md` | UIモックの報告と未決の点 |
 | `tasks/` | 指示書(`NNN-名前.md`) |
 | `archive/` | 過去の経緯(正ではない) |
