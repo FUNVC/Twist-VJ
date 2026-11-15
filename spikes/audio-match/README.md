@@ -9,7 +9,9 @@
 
 ```
 cd spikes/audio-match
-uv sync                     # .venv に依存を入れる(Python 3.10 以上。今回は uv が入れた 3.12.15 で実行)
+# リポジトリは G: にある。仮想環境は WSL 側に作る(/mnt/g 上に作ると遅い。ADR 0002)
+export UV_PROJECT_ENVIRONMENT=$HOME/vj-work/.venv
+uv sync                     # 依存を入れる(Python 3.10 以上。今回は uv が入れた 3.12.15 で実行)
 ```
 
 - **ffmpeg は pip の `imageio-ffmpeg` に同梱のバイナリを使う**(Linux 側に ffmpeg がなくてよい、sudo 不要)。
