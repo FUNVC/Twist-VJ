@@ -12,6 +12,7 @@ use crate::comp::{Blend, Comp, Draw, LayerGpu};
 use crate::control::{Control, Preview};
 use crate::data::{Cand, Rec};
 use crate::decoder::Decoder;
+use crate::perf::{Perf, StallMark};
 use crate::play::{draw_text, OV_LINES, OV_SCALE};
 use crate::player::{Player, PlayerCfg};
 use crate::sync::{Event, LockKind, Params};
@@ -45,6 +46,12 @@ pub struct LiveCfg {
     pub control_port: Option<u16>,
     /// 008:出力プレビューの口
     pub preview_port: Option<u16>,
+    /// 011:使う GPU(high / low / 名前の一部)
+    pub gpu: String,
+    /// 011:プロセスの優先度(above / high / normal)
+    pub priority: String,
+    /// 011:オフスクリーン経由で描く(比べる用)
+    pub offscreen: bool,
 }
 
 pub fn epoch_now() -> f64 {
@@ -143,6 +150,10 @@ struct Clip {
     w: u32,
     h: u32,
     gen: u64,
+    /// 動画の 1 フレームの長さ(秒、動画の時間)。pts の差から見積もる
+    fd: f64,
+    last_n: Option<u64>,
+    stall: StallMark,
 }
 
 impl Clip {
@@ -165,6 +176,9 @@ impl Clip {
             w,
             h,
             gen,
+            fd: 1.0 / 30.0,
+            last_n: None,
+            stall: StallMark::default(),
         }
     }
 
@@ -194,16 +208,19 @@ impl Clip {
             self.dec = None;
             self.next = None;
             self.t0 = None;
+            self.last_n = None;
         }
     }
 
-    /// 時刻 now に出すフレームを選ぶ。新しい絵があれば f(画素) を呼ぶ
-    fn tick(&mut self, now: f64, f: &mut dyn FnMut(&[u8])) {
+    /// 時刻 now に出すフレームを選ぶ。新しい絵があれば f(画素) を呼ぶ。
+    /// 返り値:デコードが間に合わず同じ絵を出した(動画の 1 フレームにつき 1 回 true)
+    fn tick(&mut self, now: f64, f: &mut dyn FnMut(&[u8])) -> bool {
         if self.failed || self.ended {
-            return;
+            return false;
         }
         if self.still {
-            return self.tick_still(f);
+            self.tick_still(f);
+            return false;
         }
         if self.dec.is_none() {
             match self.spawn(self.resume_at) {
@@ -214,18 +231,18 @@ impl Clip {
                 Err(e) => {
                     eprintln!("クリップ: {e}");
                     self.failed = true;
-                    return;
+                    return false;
                 }
             }
         }
         let dec = self.dec.as_ref().unwrap();
-        let (t0, speed) = (self.t0, self.speed);
-        let (taken, eof_empty, any, dur) = dec.with(|st| {
+        let (t0, speed, fd, cur) = (self.t0, self.speed, self.fd, self.cur_pts);
+        let (taken, eof_empty, any, dur, behind) = dec.with(|st| {
             let t0v = match t0 {
                 Some(v) => v,
                 None => match st.q.front() {
                     Some(f) => now - f.pts / speed,
-                    None => return (None, st.eof, st.first_frame_at.is_some(), st.duration),
+                    None => return (None, st.eof, st.first_frame_at.is_some(), st.duration, false),
                 },
             };
             let pos = (now - t0v) * speed;
@@ -237,13 +254,24 @@ impl Clip {
                     break;
                 }
             }
-            (j.map(|j| (st.take_upto(j), t0v)), st.eof && st.q.is_empty(), st.first_frame_at.is_some(), st.duration)
+            // 出すべき位置まで、デコードが追いついていない(起動・頭出しの直後は数えない)
+            let newest = st.q.back().map(|f| f.pts).or(cur);
+            let behind = t0.is_some() && !st.eof && newest.is_some_and(|l| l < pos - fd * 1.5);
+            (j.map(|j| (st.take_upto(j), t0v)), st.eof && st.q.is_empty(), st.first_frame_at.is_some(), st.duration, behind)
         });
+        let stalled = self.stall.check(behind, now, fd / speed.max(0.05));
         if self.duration.is_none() {
             self.duration = dur;
         }
         if let Some((fr, t0v)) = taken {
             self.t0 = Some(t0v);
+            if let (Some(p), Some(n)) = (self.cur_pts, self.last_n) {
+                let dt = fr.pts - p;
+                if fr.n == n + 1 && dt > 0.0 && dt < 0.2 {
+                    self.fd = 0.9 * self.fd + 0.1 * dt;
+                }
+            }
+            self.last_n = Some(fr.n);
             self.cur_pts = Some(fr.pts);
             f(&fr.data);
             if !self.got_first {
@@ -277,12 +305,14 @@ impl Clip {
             } else if self.looping {
                 self.dec = self.next.take();
                 self.t0 = None;
+                self.last_n = None;
                 self.resume_at = 0.0;
             } else {
                 self.ended = true;
                 self.dec = None;
             }
         }
+        stalled
     }
 
     /// 静止画:1 枚目が来たら出してデコーダーを捨てる。あとは何もしない(絵はレイヤーのテクスチャに残る)
@@ -362,16 +392,16 @@ impl Folder {
         self.files.get(self.idx).and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "(none)".into())
     }
 
-    fn tick(&mut self, now: f64, w: u32, h: u32, f: &mut dyn FnMut(&[u8])) {
+    fn tick(&mut self, now: f64, w: u32, h: u32, f: &mut dyn FnMut(&[u8])) -> bool {
         if self.files.is_empty() || now < self.retry_at {
-            return;
+            return false;
         }
         if self.clip.is_none() {
             // 1 本だけならループ(切れ目なし)
             self.clip = Some(Clip::new(self.files[self.idx].clone(), self.files.len() == 1, 1.0, w, h, 1_000_000 + self.idx as u64 * 1000));
         }
         let c = self.clip.as_mut().unwrap();
-        c.tick(now, f);
+        let stalled = c.tick(now, f);
         if c.failed {
             self.fails += 1;
             eprintln!("汎用素材を再生できない: {}", self.name());
@@ -389,6 +419,7 @@ impl Folder {
         } else if c.got_first {
             self.fails = 0;
         }
+        stalled
     }
 
     fn pause(&mut self) {
@@ -484,6 +515,16 @@ struct App {
     approved: Option<i64>,
     clip_gen: u64,
     quit: bool,
+    // 011
+    perf: Perf,
+    mv_stall: StallMark,
+    focused: bool,
+    refresh_checked: Option<Instant>,
+}
+
+/// いまの MV の再生速度(実時間 1 秒あたりの MV の秒)。わからなければ 1
+fn out_speed(p: &Player, now: f64) -> f64 {
+    p.sync.mapping.map(|m| m.speed(now)).filter(|s| s.is_finite() && *s > 0.05).unwrap_or(1.0)
 }
 
 fn ascii(s: &str, n: usize) -> String {
@@ -879,11 +920,18 @@ impl App {
         self.alpha = if target > self.alpha { (self.alpha + rate).min(target) } else { (self.alpha - rate).max(target) };
         self.layers[auto_i].factor = self.alpha;
         self.layers[auto_i].has_frame = shown;
+        // MV のデコードが間に合わず、同じ絵を出している(見えているときだけ数える)
+        let mv_visible = shown && self.alpha * self.layers[auto_i].opacity > 0.001;
+        let fd_wall = self.player.fd / out_speed(&self.player, now);
+        if self.mv_stall.check(mv_visible && out.late, now, fd_wall) {
+            self.perf.stall();
+        }
 
         // 手動レイヤー
         let mv_full = self.alpha >= 0.999;
         let (w, h) = (self.w, self.h);
         let mut errs: Vec<String> = Vec::new();
+        let mut stalls = 0u32;
         for l in self.layers.iter_mut().filter(|l| !l.auto) {
             // 連動:MV が出きったら隠す(フェードで)。MV が下がり始めたらすぐ戻す(最後の絵から)
             match l.link {
@@ -896,7 +944,7 @@ impl App {
                 l.gpu = Some(comp.new_layer());
             }
             let g = l.gpu.as_ref().unwrap();
-            let mut up = |d: &[u8]| comp.upload_layer(g, d);
+            let up = |d: &[u8]| comp.upload_layer(g, d);
             // 起動したクリップ:最初のフレームが来たら差し替える
             if let Some(p) = &mut l.pending {
                 let mut got = false;
@@ -921,10 +969,12 @@ impl App {
                 Source::Clip(c) => {
                     if visible {
                         let mut got = false;
-                        c.tick(now, &mut |d: &[u8]| {
+                        if c.tick(now, &mut |d: &[u8]| {
                             up(d);
                             got = true;
-                        });
+                        }) {
+                            stalls += 1;
+                        }
                         l.has_frame |= got;
                     } else {
                         c.pause();
@@ -938,10 +988,12 @@ impl App {
                 Source::Folder(fo) => {
                     if visible {
                         let mut got = false;
-                        fo.tick(now, w, h, &mut |d: &[u8]| {
+                        if fo.tick(now, w, h, &mut |d: &[u8]| {
                             up(d);
                             got = true;
-                        });
+                        }) {
+                            stalls += 1;
+                        }
                         l.has_frame |= got;
                     } else {
                         fo.pause();
@@ -952,6 +1004,9 @@ impl App {
 
         for e in errs {
             self.error(e);
+        }
+        for _ in 0..stalls {
+            self.perf.stall();
         }
 
         // 文字
@@ -1023,6 +1078,7 @@ impl App {
         // 重ねる(重ね順 = 並び。先頭が一番下)
         let mut draws = Vec::new();
         let mut gen_visible = false;
+
         for l in &self.layers {
             let a = l.opacity * l.factor;
             if a > 0.001 && l.has_frame {
@@ -1034,15 +1090,18 @@ impl App {
                 }
             }
         }
-        let want_prev = self.preview.as_ref().map(|p| p.connected()).unwrap_or(false)
-            && self.last_preview.map(|t| t.elapsed().as_secs_f64() >= 0.1).unwrap_or(true);
+        let draws_n = draws.len();
+        // プレビュー:接続した側が選んだ頻度で(既定 1 秒に 10 回。0 なら取らない)
+        let prev_iv = self.preview.as_ref().filter(|p| p.connected()).and_then(|p| p.interval());
+        let want_prev = prev_iv.is_some_and(|iv| self.last_preview.map(|t| t.elapsed().as_secs_f64() >= iv).unwrap_or(true));
         if want_prev {
             self.last_preview = Some(Instant::now());
         }
         let proc = t_start.elapsed().as_secs_f64() * 1000.0;
         self.proc_ms_max = self.proc_ms_max.max(proc);
         self.proc_ms_sum += proc;
-        comp.render(&draws, show_ov, want_prev);
+        let (wait_ms, presented) = comp.render(&draws, show_ov, want_prev);
+        let work_ms = t_start.elapsed().as_secs_f64() * 1000.0 - wait_ms;
         if let (Some(px), Some(p)) = (comp.take_preview(), &self.preview) {
             p.publish(crate::comp::PREVIEW_W, comp.prev_h, &px);
         }
@@ -1059,15 +1118,49 @@ impl App {
             self.n_mix += 1;
         }
 
+        // 計測(011)
+        self.perf.frame(t_start, work_ms, wait_ms, presented);
+        // 画面に出せなかった(最小化・隠れているなど)ときは垂直同期で待たないので、空回りしないようにリフレッシュの間隔だけ休む。
+        // 時計と再生位置は時刻から決めているので、休んでも進み続ける
+        if !presented {
+            let period = if self.perf.refresh_hz > 1.0 { 1.0 / self.perf.refresh_hz } else { 1.0 / 60.0 };
+            let left = period - t_start.elapsed().as_secs_f64();
+            if left > 0.0 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(left));
+            }
+        }
+        if self.refresh_checked.map(|t| t.elapsed().as_secs_f64() > 2.0).unwrap_or(true) {
+            self.refresh_checked = Some(Instant::now());
+            if let Some(hz) = self.comp.as_ref().and_then(|c| c.window.current_monitor()).and_then(|m| m.refresh_rate_millihertz()) {
+                self.perf.refresh_hz = hz as f64 / 1000.0;
+            }
+        }
+        let minimized = self.comp.as_ref().and_then(|c| c.window.is_minimized()).unwrap_or(false);
+        let extra = format!(
+            "・前面 {}・最小化 {}・レイヤー {} 枚(描いた {})・プレビュー {}",
+            if self.focused { "はい" } else { "いいえ" },
+            if minimized { "はい" } else { "いいえ" },
+            self.layers.len(),
+            draws_n,
+            match self.preview.as_ref().filter(|p| p.connected()).and_then(|p| p.interval()) {
+                Some(iv) => format!("{:.0}/秒", 1.0 / iv),
+                None => "なし".into(),
+            }
+        );
+        self.perf.maybe_log(&extra);
+
         // 状態を 1 秒に 10 回
         if self.control.is_some() && self.last_state.map(|t| t.elapsed().as_secs_f64() >= 0.1).unwrap_or(true) {
             self.last_state = Some(Instant::now());
-            let st = self.state_json(now, &out, age).to_string();
+            let mut perf = self.perf.json();
+            perf["focused"] = json!(self.focused);
+            perf["minimized"] = json!(minimized);
+            let st = self.state_json(now, &out, age, perf).to_string();
             self.control.as_ref().unwrap().publish(st);
         }
     }
 
-    fn state_json(&self, now: f64, out: &crate::player::TickOut, age: f64) -> Value {
+    fn state_json(&self, now: f64, out: &crate::player::TickOut, age: f64, perf: Value) -> Value {
         let sync = &self.player.sync;
         let pending = self.pending_song();
         let iv = sync.p.interval;
@@ -1145,6 +1238,11 @@ impl App {
                 v
             })
             .collect();
+        // 011:計測の項目を足す(任意の項目)
+        let mut output = json!({"display": disp, "fullscreen": fs, "width": ow, "height": oh, "fps": self.fps});
+        if let (Some(o), Value::Object(p)) = (output.as_object_mut(), perf) {
+            o.extend(p);
+        }
         json!({
             "type": "state",
             "time": now,
@@ -1154,7 +1252,7 @@ impl App {
                 "line_age": if age.is_finite() { Some(age) } else { None },
                 "level_db": if age <= self.cfg.stale_sec { self.last_level } else { None },
             },
-            "output": {"display": disp, "fullscreen": fs, "width": ow, "height": oh, "fps": self.fps},
+            "output": output,
             "layers": layers,
         })
     }
@@ -1208,7 +1306,7 @@ impl ApplicationHandler for App {
             window.set_cursor_visible(false);
         }
         let ov_h = OV_LINES * (8 * OV_SCALE + 4) + 8;
-        match Comp::new(window, self.w, self.h, ov_h) {
+        match Comp::new(window, self.w, self.h, ov_h, &self.cfg.gpu, self.cfg.offscreen) {
             Ok(g) => self.comp = Some(g),
             Err(e) => {
                 self.err = Some(e);
@@ -1229,6 +1327,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::Focused(f) => self.focused = f,
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed && !event.repeat {
                     self.key(el, &event.logical_key);
@@ -1243,15 +1342,29 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if let Some(g) = &self.comp {
             g.window.request_redraw();
+            // 011:最小化などで描画の合図が届かない環境でも、照合の取り込み・再生位置・state の送信を止めない
+            // (この PC では最小化中も合図は届いた。届かないときだけここで回す。画面に出せなければ frame の中で休む)
+            if self.last_frame_at.is_some_and(|t| t.elapsed().as_millis() > 100) {
+                self.frame(el);
+            }
         }
     }
 }
 
+/// 011:プロセスの優先度。出力 > プレビュー > UI のため、エンジンと ffmpeg を上げる(UI は通常のまま)。winproc.rs
+fn set_priority(p: &str) {
+    crate::decoder::set_child_priority(crate::winproc::class_of(p), p != "normal");
+    crate::winproc::boost_self(p);
+}
+
 pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), String> {
     pcfg.blocking = false;
+    if !cfg.list_displays {
+        set_priority(&cfg.priority);
+    }
     let (w, h) = (pcfg.w, pcfg.h);
     let folder = Folder::new(cfg.generic_dir.as_ref());
     match &cfg.generic_dir {
@@ -1364,6 +1477,10 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
         approved: None,
         clip_gen: 0,
         quit: false,
+        perf: Perf::new(),
+        mv_stall: StallMark::default(),
+        focused: false,
+        refresh_checked: None,
     };
     let r = el.run_app(&mut app).map_err(|e| format!("event loop: {e}"));
     if let Some(mut c) = child {

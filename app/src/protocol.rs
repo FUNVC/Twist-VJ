@@ -49,6 +49,52 @@ pub struct Output {
     pub width: u32,
     pub height: u32,
     pub fps: Option<f64>,
+    // 011:エンジンの計測(任意の項目。古いエンジンにはない)
+    /// フレームの間隔(直近 10 秒の中央値・95%・最大、ms)
+    pub frame_ms_p50: Option<f64>,
+    pub frame_ms_p95: Option<f64>,
+    pub frame_ms_max: Option<f64>,
+    /// 1 フレームの処理(表示の待ちを除く)
+    pub work_ms_p50: Option<f64>,
+    pub work_ms_p95: Option<f64>,
+    pub work_ms_max: Option<f64>,
+    /// 間に合わなかったフレーム(間隔がリフレッシュの 1.5 倍を超えた)
+    pub late_frames: Option<u64>,
+    pub late_frames_10s: Option<u64>,
+    /// デコードが間に合わず同じ絵を出した回数(動画のフレーム単位)
+    pub decode_stalls: Option<u64>,
+    pub decode_stalls_10s: Option<u64>,
+    pub unpresented_10s: Option<u64>,
+    pub refresh_hz: Option<f64>,
+    pub focused: Option<bool>,
+    pub minimized: Option<bool>,
+}
+
+/// 011:トップバーの「負荷」の段階
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Load {
+    /// 古いエンジン(計測の項目がない)
+    Unknown,
+    Ok,
+    /// ときどき遅れている(10 秒の 1% 以上のフレームが間に合わない、またはデコードが 10 秒に 3 回以上待った)
+    Warn,
+    /// 遅れが目に見える(10 秒の 1 割以上のフレームが間に合わない、またはデコードが 1 秒に 3 回以上待った)
+    Bad,
+}
+
+impl Output {
+    pub fn load(&self) -> Load {
+        let (Some(late), Some(stalls)) = (self.late_frames_10s, self.decode_stalls_10s) else { return Load::Unknown };
+        let hz = self.refresh_hz.filter(|h| *h > 1.0).unwrap_or(60.0);
+        let ratio = late as f64 / (hz * 10.0);
+        if ratio >= 0.1 || stalls >= 30 {
+            Load::Bad
+        } else if ratio >= 0.01 || stalls >= 3 {
+            Load::Warn
+        } else {
+            Load::Ok
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -92,6 +138,68 @@ pub struct State {
     pub matcher: Matcher,
     pub output: Output,
     pub layers: Vec<Layer>,
+}
+
+fn r(v: Option<f64>, step: f64) -> String {
+    v.map(|x| format!("{}", (x / step).round() as i64)).unwrap_or_else(|| "-".into())
+}
+
+/// 011:表示に使う桁に丸めた state の「鍵」。
+/// 1 つめ(大きな変化):照合の状態・曲・レイヤーの並びとファイル・出力先・負荷の段階など。変わったらすぐ画面に渡す。
+/// 2 つめ(小さな変化):位置の秒・速度・メーター・数字など。操作画面の状態に合わせた間隔で渡す
+pub fn view_keys(s: &State) -> (String, String) {
+    let m = &s.mat;
+    let conf_bucket = match m.conf.unwrap_or(0.0) {
+        v if v >= 40.0 => 3,
+        v if v >= 25.0 => 2,
+        v if v > 0.0 => 1,
+        _ => 0,
+    };
+    let silent = s.matcher.level_db.is_some_and(|d| d < -55.0);
+    let mut major = format!(
+        "{}|{:?}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{:?}|{}x{}|{}|{:?}",
+        m.state,
+        m.song,
+        m.file,
+        m.mode,
+        m.correcting == Some(true),
+        conf_bucket,
+        m.reanalysis_sec.map(|x| x.round() as i64),
+        r(m.nudge_ms, 1.0),
+        r(m.latency_ms, 1.0),
+        s.matcher.alive,
+        silent,
+        s.output.display,
+        s.output.width,
+        s.output.height,
+        s.output.fullscreen,
+        s.output.load(),
+    );
+    for l in &s.layers {
+        let lf = if l.link_factor <= 0.0 { 0 } else if l.link_factor < 0.5 { 1 } else { 2 };
+        major.push_str(&format!("|{}:{}:{}:{}:{}:{}:{}:{:?}", l.id, l.kind, l.name, (l.opacity * 100.0).round() as i32, l.blend, l.link, lf, l.file));
+    }
+    let o = &s.output;
+    let mut minor = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        r(m.pos, 1.0),
+        r(m.duration, 1.0),
+        r(m.speed, 0.001),
+        r(m.refined_ago, 1.0),
+        r(m.next_refine_in, 1.0),
+        r(m.fade_left, 0.1),
+        r(m.key_shift, 1.0),
+        r(s.matcher.level_db, 1.0),
+        r(o.fps, 1.0),
+        r(o.frame_ms_p95, 0.1),
+        r(o.late_frames_10s.map(|x| x as f64), 1.0),
+        r(o.decode_stalls_10s.map(|x| x as f64), 1.0),
+    );
+    for l in &s.layers {
+        // クリップの進み具合の棒(幅 140 程度)は 0.5 秒刻みで十分
+        minor.push_str(&format!("|{}:{}", r(l.pos, 0.5), r(l.duration, 0.5)));
+    }
+    (major, minor)
 }
 
 /// エンジンから届く1行

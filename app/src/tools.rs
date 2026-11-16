@@ -227,8 +227,11 @@ pub fn thumbnail(ffmpeg: PathBuf, file: String) {
     });
 }
 
-/// 出力プレビュー(段階3)。--preview-port に接続し、縮小画像を受け取る
+/// 出力プレビュー(段階3)。--preview-port に接続し、縮小画像を受け取る。
+/// 011:受け取る頻度は操作画面の状態と設定で決め(`pace::preview_fps`)、変わったら {"fps":N} の行をエンジンに送る。
+/// 古いエンジン(行を読まない)からは 1 秒に 10 枚届くので、こちらで間引く。0 のときは受け取ったものを捨てる
 pub fn preview() {
+    use std::io::Write;
     std::thread::spawn(move || loop {
         let port = crate::engine::PREVIEW_PORT.load(std::sync::atomic::Ordering::Relaxed);
         if port == 0 {
@@ -236,21 +239,61 @@ pub fn preview() {
             continue;
         }
         if let Ok(s) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), std::time::Duration::from_millis(300)) {
-            let mut r = BufReader::new(s);
-            loop {
-                let mut hdr = [0u8; 8];
-                if r.read_exact(&mut hdr).is_err() {
-                    break;
+            // 頻度の行を送る(読み取りの合間に、変わったときだけ)
+            let mut wr = s.try_clone().ok();
+            let mut sent_fps: Option<u32> = None;
+            let send_fps = |wr: &mut Option<std::net::TcpStream>, sent: &mut Option<u32>| {
+                let want = crate::pace::preview_fps();
+                if *sent != Some(want) {
+                    if let Some(w) = wr.as_mut() {
+                        let _ = writeln!(w, "{{\"fps\":{want}}}");
+                        let _ = w.flush();
+                    }
+                    *sent = Some(want);
                 }
+                want
+            };
+            send_fps(&mut wr, &mut sent_fps);
+            // 受け取りが止まっても(頻度 0)頻度の変化に気づけるよう、読み取りは時間を区切る
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+            let mut r = BufReader::new(s);
+            let mut last_pub: Option<std::time::Instant> = None;
+            let mut hdr = [0u8; 8];
+            let mut got = 0usize;
+            'conn: loop {
+                let want = send_fps(&mut wr, &mut sent_fps);
+                // 8 バイトの頭(時間切れなら頻度を見直して続ける)
+                while got < 8 {
+                    match r.read(&mut hdr[got..]) {
+                        Ok(0) => break 'conn,
+                        Ok(n) => got += n,
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue 'conn,
+                        Err(_) => break 'conn,
+                    }
+                }
+                got = 0;
                 let w = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
                 let h = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
                 if w == 0 || h == 0 || w > 4096 || h > 4096 {
                     break;
                 }
                 let mut px = vec![0u8; (w * h * 4) as usize];
-                if r.read_exact(&mut px).is_err() {
-                    break;
+                let mut off = 0;
+                while off < px.len() {
+                    match r.read(&mut px[off..]) {
+                        Ok(0) => break 'conn,
+                        Ok(n) => off += n,
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                        Err(_) => break 'conn,
+                    }
                 }
+                // 頻度より速く届いたら捨てる(古いエンジン)。0 なら全部捨てる
+                let due = want > 0 && last_pub.is_none_or(|t| t.elapsed().as_secs_f64() >= 0.9 / want as f64);
+                if !due {
+                    crate::perf::PREVIEW_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                last_pub = Some(std::time::Instant::now());
                 bg::send(Bg::Preview { w, h, rgba: px });
             }
         }

@@ -136,7 +136,16 @@ fn conf_meter<'a>(conf: Option<f64>) -> El<'a> {
     }
 }
 
+/// 011:組み立ての回数と時間を数え、描画の回数を数える部品を重ねる
 pub fn view(app: &App) -> El<'_> {
+    let t0 = std::time::Instant::now();
+    let root = view_main(app);
+    crate::perf::VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::perf::VIEW_US.fetch_add(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    stack![root, crate::perf::DrawCounter].into()
+}
+
+fn view_main(app: &App) -> El<'_> {
     let top = topbar(app);
     let left: El = if app.first_run() { onboarding(app) } else { layers(app) };
     let side_w = if app.win_width < 1500.0 { dim::SIZE_SIDE_COLUMN_MIN } else { dim::SIZE_SIDE_COLUMN };
@@ -206,6 +215,7 @@ fn topbar(app: &App) -> El<'_> {
         sep(),
         out,
         space().width(Length::Fill),
+        load_badge(app),
         fake,
         t(format!("● {conn_label}"), ts::CAPTION, conn_col),
         key_button("F2", "設定", Some(Msg::ToggleSettings), app.settings_open, false, dim::SIZE_CONTROL_MD),
@@ -213,6 +223,37 @@ fn topbar(app: &App) -> El<'_> {
     .spacing(12)
     .align_y(Alignment::Center);
     container(bar).padding([0, 12]).height(dim::SIZE_TOPBAR).align_y(Alignment::Center).width(Length::Fill).style(boxed(c::BACKGROUND_PANEL, c::BORDER_SUBTLE, 0.0)).into()
+}
+
+/// 011:負荷。エンジンのフレームが間に合っているか、デコードが追いついているか。正常なら目立たせない。
+/// 乗せると数字(フレームの間隔・処理時間・遅れの回数、操作画面の描き直しの回数)を出す
+fn load_badge(app: &App) -> El<'_> {
+    use crate::protocol::Load;
+    let Some(o) = app.st.as_ref().map(|s| &s.output) else { return space().width(0).into() };
+    let late = o.late_frames_10s.unwrap_or(0);
+    let stalls = o.decode_stalls_10s.unwrap_or(0);
+    let (label, fg, bg) = match o.load() {
+        Load::Unknown => return space().width(0).into(),
+        Load::Ok => (format!("負荷 {:.1}ms", o.work_ms_p95.unwrap_or(0.0)), c::TEXT_TERTIARY, Color::TRANSPARENT),
+        Load::Warn => (format!("⚠ 負荷 遅れ {late}・デコード待ち {stalls}/10秒"), c::WARNING_DEFAULT, c::WARNING_MUTED),
+        Load::Bad => (format!("✕ 負荷 遅れ {late}・デコード待ち {stalls}/10秒"), c::DANGER_DEFAULT, c::DANGER_MUTED),
+    };
+    let f1 = |v: Option<f64>| v.map(|x| format!("{x:.1}")).unwrap_or("—".into());
+    let p = &app.perf;
+    let detail = column![
+        t("出力(エンジン)の直近 10 秒", ts::CAPTION, c::TEXT_SECONDARY).font(BOLD),
+        mono(format!("フレームの間隔  中央 {} / 95% {} / 最大 {} ms", f1(o.frame_ms_p50), f1(o.frame_ms_p95), f1(o.frame_ms_max)), ts::CAPTION, c::TEXT_PRIMARY),
+        mono(format!("1 フレームの処理 中央 {} / 95% {} / 最大 {} ms", f1(o.work_ms_p50), f1(o.work_ms_p95), f1(o.work_ms_max)), ts::CAPTION, c::TEXT_PRIMARY),
+        mono(format!("間に合わない {late} 回(起動から {})", o.late_frames.unwrap_or(0)), ts::CAPTION, c::TEXT_PRIMARY),
+        mono(format!("デコード待ち(同じ絵) {stalls} 回(起動から {})", o.decode_stalls.unwrap_or(0)), ts::CAPTION, c::TEXT_PRIMARY),
+        mono(format!("画面 {} Hz・出力の窓 {}", o.refresh_hz.map(|x| format!("{x:.0}")).unwrap_or("—".into()), match (o.focused, o.minimized) { (_, Some(true)) => "最小化", (Some(true), _) => "前面", _ => "前面でない" }), ts::CAPTION, c::TEXT_SECONDARY),
+        t("操作画面", ts::CAPTION, c::TEXT_SECONDARY).font(BOLD),
+        mono(format!("描き直し {:.1} 回/秒(state {:.1}・プレビュー {:.1})", p.draws, p.states, p.previews), ts::CAPTION, c::TEXT_PRIMARY),
+    ]
+    .spacing(2);
+    let tip = container(detail).padding(8).style(boxed(c::BACKGROUND_OVERLAY, c::BORDER_DEFAULT, dim::RADIUS_INNER));
+    let badge = container(mono(label, ts::CAPTION, fg)).padding([2, 6]).style(boxed(bg, Color::TRANSPARENT, 4.0));
+    tooltip(badge, tip, tooltip::Position::Bottom).into()
 }
 
 fn sep<'a>() -> El<'a> {
@@ -242,8 +283,7 @@ fn alert_strip(app: &App) -> Option<El<'_>> {
             let why = if lib_empty {
                 "照合データが 0 曲です".to_string()
             } else {
-                let log = crate::config::data_dir().join("matcher.log");
-                let last = std::fs::read(&log).ok().map(|b| String::from_utf8_lossy(&b).lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").to_string()).unwrap_or_default();
+                let last = &app.matcher_last;
                 if last.is_empty() { "照合の側のログ(matcher.log)を確かめてください".into() } else { format!("照合の側の最後のログ: {}", ellipsize(&last, 120)) }
             };
             items.push((format!("⚠ 照合の側から行が届いていません。映像は汎用素材で続きます。{why}。直らなければ F2 → 「適用して起動し直す」"), c::DANGER_DEFAULT, c::DANGER_MUTED));
@@ -262,7 +302,7 @@ fn alert_strip(app: &App) -> Option<El<'_>> {
             items.push(("▭ 出力先のディスプレイがありません(F2 → 出力先を選ぶ)".into(), c::DANGER_DEFAULT, c::DANGER_MUTED));
         }
         if let Some(f) = &s.mat.file {
-            if !app.args.fake && !std::path::Path::new(f).is_file() {
+            if app.is_missing(f) {
                 items.push((format!("✕ MV のファイルが見つかりません: {f}"), c::DANGER_DEFAULT, c::DANGER_MUTED));
             }
         }
@@ -339,8 +379,13 @@ fn preview(app: &App) -> El<'_> {
     ];
     let w = (if app.win_width < 1500.0 { dim::SIZE_SIDE_COLUMN_MIN } else { dim::SIZE_SIDE_COLUMN }) - 26.0;
     let h = w * 9.0 / 16.0;
-    let inner: El = if let Some(p) = &app.preview {
+    let inner: El = if let Some(f) = &app.preview_frame {
+        // 011:同じテクスチャを書き換えて描く(届くたびに画像を作り直さない)
+        iced::widget::Shader::new(crate::preview_gpu::Program { frame: f.clone() }).width(w).height(h).into()
+    } else if let Some(p) = &app.preview {
         image(p.clone()).width(w).height(h).into()
+    } else if app.cfg.preview_fps == 0 && app.st.is_some() {
+        container(t("プレビューはオフ(F2 → 出力プレビュー)", ts::CAPTION, c::TEXT_DISABLED)).center(Length::Fill).into()
     } else {
         // プレビューの口(段階3)がまだないときは、いま出ているはずのものを文字とサムネで示す
         let st = app.match_state();
@@ -392,7 +437,8 @@ fn match_panel(app: &App) -> El<'_> {
     let thumb: El = match m.and_then(|m| m.file.as_ref()).and_then(|f| app.thumbs.get(f)) {
         Some(h) => image(h.clone()).width(thumb_w).height(108).opacity(if state == "releasing" { 0.4_f32 } else { 1.0 }).into(),
         None => {
-            let pulse = if state == "listening" { 0.5 + 0.5 * ((app.started.elapsed().as_millis() % 1600) as f32 / 1600.0 * std::f32::consts::TAU).sin() } else { 1.0 };
+            // 011:待機中の明滅はやめた(描き直しを続けないため)
+            let pulse = if state == "listening" { 0.5 } else { 1.0 };
             let col = match state.as_str() { "locked" => c::STATE_LOCKED, "pending" => c::STATE_PENDING, _ => c::STATE_LISTENING };
             container(t(match state.as_str() { "locked" => "♪", "listening" => "◌", "pending" => "◆", "releasing" => "◐", _ => "—" }, 36.0, col.scale_alpha(0.4 + 0.6 * pulse)))
                 .center(Length::Fixed(thumb_w))
@@ -611,6 +657,10 @@ fn settings(app: &App) -> El<'_> {
         field("音声入力", column![pick_list(devs, sel_dev, Msg::SetDevice).text_size(ts::LABEL).width(Length::Fill), dev_note, small_button("一覧を取り直す", Msg::RefreshDevices)].spacing(4).into()),
         field("MV のフォルダ(照合する動画)", column![path_text(&app.cfg.mv_dir), mv_note, row![small_button("フォルダを選ぶ…", Msg::PickMvDir), small_button("照合データを作り直す", Msg::RebuildLibrary)].spacing(6)].spacing(4).into()),
         field("汎用素材のフォルダ(MV がないときに流す)", column![path_text(&app.cfg.generic_dir), gen_note, small_button("フォルダを選ぶ…", Msg::PickGenericDir)].spacing(4).into()),
+        field("出力プレビュー(1 秒あたり)", column![
+            segmented(&[("オフ", Msg::PreviewFps(0), app.cfg.preview_fps == 0), ("5", Msg::PreviewFps(5), app.cfg.preview_fps == 5), ("10", Msg::PreviewFps(10), app.cfg.preview_fps >= 10)], true),
+            t("少ないほど操作画面が軽くなります(操作画面が前面でないときは 2、最小化中は止めます)", ts::CAPTION, c::TEXT_TERTIARY),
+        ].spacing(4).into()),
         field("遅延補正", row![small_button("−5", Msg::LatencyDelta(-5)), mono(format!("{:+} ms", app.cfg.latency_ms), ts::MONO_VALUE, c::TEXT_PRIMARY), small_button("+5", Msg::LatencyDelta(5)), t("映像を前倒しする量", ts::CAPTION, c::TEXT_TERTIARY)].spacing(6).align_y(Alignment::Center).into()),
         field("セット", column![
             t(app.set_path.display().to_string(), ts::CAPTION, c::TEXT_TERTIARY),
@@ -826,7 +876,7 @@ fn clip_grid<'a>(app: &'a App, l: &'a crate::config::SetLayer, connected: bool, 
         let playing = live_file.as_deref() == Some(crate::norm(&clip.file).as_str());
         let hovered = app.hover_clip.as_ref() == Some(&(l.id.clone(), i));
         let flash = app.flash.as_ref().is_some_and(|(fl, fi, t)| *fl == l.id && *fi == i && t.elapsed().as_millis() < 150);
-        let missing = !app.args.fake && !std::path::Path::new(&clip.file).is_file();
+        let missing = app.is_missing(&clip.file);
         let is_img = crate::config::is_image(&clip.file);
         let menu_open = app.clip_menu.as_ref() == Some(&(l.id.clone(), i));
         let thumb: El = match app.thumbs.get(&clip.file) {

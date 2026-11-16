@@ -23,7 +23,27 @@ struct Sim {
 impl Sim {
     fn new(start_locked: bool) -> Self {
         let mut st = State::default();
-        st.output = Output { display: Some(1), fullscreen: true, width: 1920, height: 1080, fps: Some(60.0) };
+        st.output = Output {
+            display: Some(1),
+            fullscreen: true,
+            width: 1920,
+            height: 1080,
+            fps: Some(60.0),
+            frame_ms_p50: Some(16.7),
+            frame_ms_p95: Some(17.1),
+            frame_ms_max: Some(18.0),
+            work_ms_p50: Some(0.6),
+            work_ms_p95: Some(1.2),
+            work_ms_max: Some(2.4),
+            late_frames: Some(0),
+            late_frames_10s: Some(0),
+            decode_stalls: Some(0),
+            decode_stalls_10s: Some(0),
+            unpresented_10s: Some(0),
+            refresh_hz: Some(60.0),
+            focused: Some(false),
+            minimized: Some(false),
+        };
         st.matcher = Matcher { alive: true, line_age: Some(0.2), level_db: Some(-18.0) };
         st.mat = Match {
             state: "listening".into(),

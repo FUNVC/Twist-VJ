@@ -59,6 +59,16 @@ pub struct Decoder {
     pub frame_bytes: usize,
 }
 
+/// 011:ffmpeg を起動するときの優先度クラス(0 = 指定しない)。エンジンと同じにする
+static CHILD_PRIORITY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 011:ffmpeg の省電力の調整(EcoQoS)を切る
+static CHILD_NO_THROTTLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_child_priority(class: u32, no_throttle: bool) {
+    CHILD_PRIORITY.store(class, std::sync::atomic::Ordering::Relaxed);
+    CHILD_NO_THROTTLE.store(no_throttle, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn ffmpeg_exe() -> String {
     std::env::var("FFMPEG").unwrap_or_else(|_| "ffmpeg".into())
 }
@@ -100,7 +110,8 @@ impl Decoder {
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            let prio = CHILD_PRIORITY.load(std::sync::atomic::Ordering::Relaxed);
+            cmd.creation_flags(CREATE_NO_WINDOW | prio);
         }
         let spawned = Instant::now();
         let sh = Arc::new(Shared { m: Mutex::new(State::default()), cv: Condvar::new() });
@@ -110,7 +121,12 @@ impl Decoder {
         let sh2 = sh.clone();
         thread::spawn(move || {
             let mut child = match cmd.spawn() {
-                Ok(c) => c,
+                Ok(c) => {
+                    if CHILD_NO_THROTTLE.load(std::sync::atomic::Ordering::Relaxed) {
+                        crate::winproc::child(&c);
+                    }
+                    c
+                }
                 Err(e) => {
                     eprintln!("ffmpeg を起動できない({}): {e}", ffmpeg_exe());
                     let mut st = sh2.m.lock().unwrap();

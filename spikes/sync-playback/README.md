@@ -218,6 +218,13 @@ cmd.exe なら `feed ... | sync-playback.exe live ...` のパイプでも動く�
 | `--stale-sec` | 3 | 照合の行がこの秒数来なければ汎用素材に戻し、画面に `MATCHER STOPPED` と出す |
 | `--latency-ms` | 0 | 遅延補正(映像を何 ms 前倒しするか) |
 | `--exit-after` | なし | 自動で閉じる(試し用) |
+| `--gpu` | high | 使う GPU。`high`(高性能)/ `low`(省電力 = 内蔵 GPU)/ 名前の一部(例 `intel`)。起動時に `GPU の候補` が標準エラーに並ぶ(011) |
+| `--priority` | above | `above`:エンジンと ffmpeg の CPU の優先度クラスを「通常より上」、GPU の優先度も上げ、Windows の省電力の調整(EcoQoS)を切る。`high`:さらに上。`normal`:何もしない(011) |
+| `--offscreen` | | 合成を一度オフスクリーン(1280x720)に描いてから画面に出す(011 より前の描き方。比べる用。既定は画面に直接重ねる) |
+
+**計測(011)**:10 秒ごとに標準エラーへ `計測(直近10秒): 描画 … 回(… fps)・間隔 中央/95%/最大・処理 中央/95%/最大・表示の待ち・間に合わない … 回・デコード待ち … 回・画面に出せず … 回・前面・最小化・レイヤー・プレビュー` の 1 行。
+「間隔」はフレームの始まりの間隔(画面の更新の速さ)、「処理」は 1 フレームの処理(表示の待ちを除く)、「間に合わない」は間隔がリフレッシュの 1.5 倍を超えたフレーム、
+「デコード待ち」はデコードが間に合わず同じ絵を出した回数(動画の 1 フレームにつき 1 回)。同じ値を state の `output` にも入れる(`frame_ms_p95` など。control-protocol.md)。
 
 live の既定(003 の数値で推した値。引数で変えられる):`--theta 8 --lose-theta 5 --lose-sec 3 --settle-n 5 --reanalysis-n 5 --interval 15 --absorb-sec 2 --fade-sec 0.5`。
 
@@ -236,7 +243,7 @@ live の既定(003 の数値で推した値。引数で変えられる):`--theta
 
 `--control-port <番号>`(0 なら空きを選び、標準エラーに `CONTROL_PORT=<番号>`)で、`127.0.0.1` の TCP で UI からの接続を待つ。
 約束は `docs/architecture/control-protocol.md`。接続がなくても今までどおり動く(キーも効く)。
-`--preview-port <番号>` で出力プレビュー(幅 320、RGBA8、1 秒に約 10 回)。
+`--preview-port <番号>` で出力プレビュー(幅 320、RGBA8、1 秒に約 10 回)。接続した側が `{"fps":5}` の行を送ると頻度を変える(0 = 取り出さない。011)。
 
 ```powershell
 & $exe live G:\vj-work\generic --window --status --control-port 47800 --preview-port 47801 --from-cmd "G:\path\run_matcher.cmd"

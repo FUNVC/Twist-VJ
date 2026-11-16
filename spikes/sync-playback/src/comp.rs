@@ -1,6 +1,9 @@
 //! 008:レイヤーを重ねる描画(live 用)。
-//! 各レイヤーの絵を w×h のキャンバス(オフスクリーン)に重ね順で描き、キャンバスを画面に出す(状態の文字はこのときに重ねる)。
-//! 出力プレビュー:キャンバスを幅 320 に縮めて読み出す(読み出しは待たない。前の読み出しが終わっていなければ間引く)。
+//! 011:各レイヤーの絵を画面に直接、重ね順で描く(状態の文字はその上に重ねる)。フルスクリーンの中間テクスチャを使わない
+//! (内蔵 GPU ではフルスクリーンの読み書きの回数がそのまま重さになるため)。
+//! 出力プレビュー:プレビューを取るフレームだけ、同じレイヤーを幅 320 のテクスチャにも描いて読み出す
+//! (読み出しは待たない。前の読み出しが終わっていなければ間引く)。
+//! `offscreen = true` のときは 008 の描き方(w×h のキャンバスに重ねてから画面へ)。比べる用。
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -86,6 +89,14 @@ struct VO { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
   }
   return vec4<f32>(c, 1.0);
 }
+@fragment fn fs_ov(i: VO) -> @location(0) vec4<f32> {
+  // 状態の文字だけを画面に重ねる(011 の直接描き)
+  if (i.uv.y >= u.ov_frac) {
+    discard;
+  }
+  let o = textureSampleLevel(otex, samp, vec2<f32>(i.uv.x, i.uv.y / u.ov_frac), 0.0);
+  return vec4<f32>(o.rgb, o.a);
+}
 @fragment fn fs_plain(i: VO) -> @location(0) vec4<f32> {
   return vec4<f32>(textureSampleLevel(ctex, samp, i.uv, 0.0).rgb, 1.0);
 }
@@ -113,7 +124,12 @@ pub struct Comp {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     layer_bgl: wgpu::BindGroupLayout,
+    /// キャンバス・プレビュー(RGBA8 sRGB)に描くレイヤー
     layer_pipes: Vec<wgpu::RenderPipeline>,
+    /// 画面(surface の形式)に直接描くレイヤー
+    layer_pipes_out: Vec<wgpu::RenderPipeline>,
+    ov_pipe: wgpu::RenderPipeline,
+    offscreen: bool,
     sampler: wgpu::Sampler,
     canvas_view: wgpu::TextureView,
     otex: wgpu::Texture,
@@ -136,7 +152,8 @@ pub struct Comp {
 const CANVAS_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 impl Comp {
-    pub fn new(window: Arc<Window>, w: u32, h: u32, ov_h: u32) -> Result<Comp, String> {
+    /// gpu:"high"(高性能)/ "low"(省電力。内蔵 GPU)/ それ以外は GPU の名前の一部
+    pub fn new(window: Arc<Window>, w: u32, h: u32, ov_h: u32, gpu: &str, offscreen: bool) -> Result<Comp, String> {
         let order: Vec<wgpu::Backends> = match std::env::var("WGPU_BACKEND").ok().as_deref() {
             Some("vulkan") => vec![wgpu::Backends::VULKAN],
             Some("dx12") => vec![wgpu::Backends::DX12],
@@ -155,21 +172,41 @@ impl Comp {
                     continue;
                 }
             };
-            let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })) {
-                Ok(a) => a,
-                Err(e) => {
-                    errs.push(format!("{b:?} adapter: {e}"));
-                    continue;
+            // GPU の一覧(内蔵 GPU があるか確かめられるように)
+            let all = pollster::block_on(instance.enumerate_adapters(b));
+            for (i, a) in all.iter().enumerate() {
+                let inf = a.get_info();
+                eprintln!("GPU の候補 {b:?} {i}: {} ({:?}){}", inf.name, inf.device_type, if a.is_surface_supported(&surface) { "" } else { " 画面に出せない" });
+            }
+            let want = gpu.trim().to_lowercase();
+            let by_name = if want.is_empty() || want == "high" || want == "low" {
+                None
+            } else {
+                let found = all.into_iter().find(|a| a.get_info().name.to_lowercase().contains(&want) && a.is_surface_supported(&surface));
+                if found.is_none() {
+                    eprintln!("--gpu {gpu}: 名前の合う GPU がない。高性能な GPU を使う");
                 }
+                found
+            };
+            let pref = if want == "low" { wgpu::PowerPreference::LowPower } else { wgpu::PowerPreference::HighPerformance };
+            let adapter = match by_name {
+                Some(a) => a,
+                None => match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: pref,
+                    force_fallback_adapter: false,
+                    compatible_surface: Some(&surface),
+                    ..Default::default()
+                })) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        errs.push(format!("{b:?} adapter: {e}"));
+                        continue;
+                    }
+                },
             };
             match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) {
                 Ok((d, q)) => {
-                    eprintln!("GPU: {} ({:?})", adapter.get_info().name, adapter.get_info().backend);
+                    eprintln!("GPU: {} ({:?}, {:?})  描き方: {}", adapter.get_info().name, adapter.get_info().backend, adapter.get_info().device_type, if offscreen { "オフスクリーン経由" } else { "画面に直接" });
                     got = Some((surface, adapter, d, q));
                     break;
                 }
@@ -248,6 +285,7 @@ impl Comp {
             bs(F::Zero, F::Src),             // multiply: d × s
         ];
         let layer_pipes = blends.iter().map(|b| mk_pipe(&layer_sm, &layer_layout, "fs", CANVAS_FMT, Some(*b))).collect();
+        let layer_pipes_out = blends.iter().map(|b| mk_pipe(&layer_sm, &layer_layout, "fs", config.format, Some(*b))).collect();
 
         // キャンバス
         let mk_tex = |w: u32, h: u32, usage: wgpu::TextureUsages| {
@@ -272,6 +310,8 @@ impl Comp {
         let blit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&blit_bgl)], immediate_size: 0 });
         let blit_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(BLIT_SHADER.into()) });
         let blit_pipe = mk_pipe(&blit_sm, &blit_layout, "fs", config.format, None);
+        let ov_blend = wgpu::BlendState { color: BC { src_factor: F::SrcAlpha, dst_factor: F::OneMinusSrcAlpha, operation: Op::Add }, alpha: keep_alpha };
+        let ov_pipe = mk_pipe(&blit_sm, &blit_layout, "fs_ov", config.format, Some(ov_blend));
         let blit_ubuf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let blit_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -304,6 +344,9 @@ impl Comp {
             config,
             layer_bgl,
             layer_pipes,
+            layer_pipes_out,
+            ov_pipe,
+            offscreen,
             sampler,
             canvas_view,
             otex,
@@ -377,8 +420,9 @@ impl Comp {
         }
     }
 
-    /// 重ねて画面に出す。want_preview = true ならプレビューの読み出しを始める(前のが終わっていなければ間引く)
-    pub fn render(&mut self, draws: &[Draw], show_ov: bool, want_preview: bool) {
+    /// 重ねて画面に出す。want_preview = true ならプレビューの読み出しを始める(前のが終わっていなければ間引く)。
+    /// 返り値:(表示の待ち ms(画面の画像の取得と present), 画面に出せたか)
+    pub fn render(&mut self, draws: &[Draw], show_ov: bool, want_preview: bool) -> (f64, bool) {
         let _ = self.device.poll(wgpu::PollType::Poll);
         let ov_frac = self.ov_h as f32 / self.h as f32;
         self.queue.write_buffer(&self.blit_ubuf, 0, bytemuck::cast_slice(&[ov_frac, if show_ov { 1.0 } else { 0.0 }, 0.0f32, 0.0]));
@@ -386,11 +430,24 @@ impl Comp {
             self.queue.write_buffer(&d.gpu.ubuf, 0, bytemuck::cast_slice(&[d.alpha.clamp(0.0, 1.0), d.blend.idx() as f32, 0.0f32, 0.0]));
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
-        {
+        let do_prev = want_preview && self.prev_state.load(Ordering::SeqCst) == 0;
+        // 画面の画像を取る(Fifo ではここで垂直同期を待つことがある。待った時間を数える)
+        let t_acq = std::time::Instant::now();
+        let st = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                None
+            }
+            _ => None,
+        };
+        let mut wait = t_acq.elapsed().as_secs_f64() * 1000.0;
+        let presented = st.is_some();
+        let pass = |enc: &'_ mut wgpu::CommandEncoder, view: &wgpu::TextureView, f: &mut dyn FnMut(&mut wgpu::RenderPass)| {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.canvas_view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
@@ -400,32 +457,51 @@ impl Comp {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            f(&mut rp);
+        };
+        let layers = |pipes: &[wgpu::RenderPipeline], rp: &mut wgpu::RenderPass| {
             for d in draws {
-                rp.set_pipeline(&self.layer_pipes[d.blend.idx()]);
+                rp.set_pipeline(&pipes[d.blend.idx()]);
                 rp.set_bind_group(0, &d.gpu.bind, &[]);
                 rp.draw(0..3, 0..1);
             }
-        }
-        let do_prev = want_preview && self.prev_state.load(Ordering::SeqCst) == 0;
-        if do_prev {
-            {
-                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: None,
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.prev_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
+        };
+        let surf_view = st.as_ref().map(|t| t.texture.create_view(&Default::default()));
+        if self.offscreen {
+            // 008 の描き方:キャンバスに重ねてから、画面とプレビューへ
+            pass(&mut enc, &self.canvas_view, &mut |rp| layers(&self.layer_pipes, rp));
+            if do_prev {
+                pass(&mut enc, &self.prev_view, &mut |rp| {
+                    rp.set_pipeline(&self.prev_pipe);
+                    rp.set_bind_group(0, &self.blit_bind, &[]);
+                    rp.draw(0..3, 0..1);
                 });
-                rp.set_pipeline(&self.prev_pipe);
-                rp.set_bind_group(0, &self.blit_bind, &[]);
-                rp.draw(0..3, 0..1);
             }
+            if let Some(v) = &surf_view {
+                pass(&mut enc, v, &mut |rp| {
+                    rp.set_pipeline(&self.blit_pipe);
+                    rp.set_bind_group(0, &self.blit_bind, &[]);
+                    rp.draw(0..3, 0..1);
+                });
+            }
+        } else {
+            // 画面に直接重ねる。文字はその上に
+            if let Some(v) = &surf_view {
+                pass(&mut enc, v, &mut |rp| {
+                    layers(&self.layer_pipes_out, rp);
+                    if show_ov {
+                        rp.set_pipeline(&self.ov_pipe);
+                        rp.set_bind_group(0, &self.blit_bind, &[]);
+                        rp.draw(0..3, 0..1);
+                    }
+                });
+            }
+            // プレビューを取るフレームだけ、同じレイヤーを小さく描く
+            if do_prev {
+                pass(&mut enc, &self.prev_view, &mut |rp| layers(&self.layer_pipes, rp));
+            }
+        }
+        if do_prev {
             enc.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo { texture: &self.prev_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 wgpu::TexelCopyBufferInfo {
@@ -435,36 +511,11 @@ impl Comp {
                 wgpu::Extent3d { width: PREVIEW_W, height: self.prev_h, depth_or_array_layers: 1 },
             );
         }
-        let st = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                None
-            }
-            _ => None,
-        };
-        if let Some(st) = &st {
-            let view = st.texture.create_view(&Default::default());
-            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rp.set_pipeline(&self.blit_pipe);
-            rp.set_bind_group(0, &self.blit_bind, &[]);
-            rp.draw(0..3, 0..1);
-        }
         self.queue.submit([enc.finish()]);
         if let Some(st) = st {
+            let t_pr = std::time::Instant::now();
             self.queue.present(st);
+            wait += t_pr.elapsed().as_secs_f64() * 1000.0;
         }
         if do_prev {
             self.prev_state.store(1, Ordering::SeqCst);
@@ -473,6 +524,7 @@ impl Comp {
                 ps.store(if r.is_ok() { 2 } else { 3 }, Ordering::SeqCst);
             });
         }
+        (wait, presented)
     }
 
     /// 読み出しが終わっていればプレビューの画素を返す(幅 320、RGBA8)

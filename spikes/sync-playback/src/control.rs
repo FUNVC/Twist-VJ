@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -191,7 +191,12 @@ struct PShared {
     cv: Condvar,
     session: AtomicU64,
     connected: AtomicBool,
+    /// 011:接続した側が選んだ頻度(1 秒あたりの枚数。0 = 送らない)。接続ごとに既定の 10 に戻す
+    fps: AtomicU32,
 }
+
+/// プレビューの既定の頻度(1 秒あたり)
+const PREVIEW_FPS_DEFAULT: u32 = 10;
 
 pub struct Preview {
     pub port: u16,
@@ -203,16 +208,46 @@ impl Preview {
         let l = bind(port, "プレビュー")?;
         let port = l.local_addr().map(|a| a.port()).unwrap_or(port);
         eprintln!("PREVIEW_PORT={port}");
-        let sh = Arc::new(PShared { m: Mutex::new((0, Arc::new(Vec::new()))), cv: Condvar::new(), session: AtomicU64::new(0), connected: AtomicBool::new(false) });
+        let sh = Arc::new(PShared {
+            m: Mutex::new((0, Arc::new(Vec::new()))),
+            cv: Condvar::new(),
+            session: AtomicU64::new(0),
+            connected: AtomicBool::new(false),
+            fps: AtomicU32::new(PREVIEW_FPS_DEFAULT),
+        });
         let sh2 = sh.clone();
         thread::spawn(move || {
             for s in l.incoming() {
                 let Ok(mut s) = s else { continue };
                 let id = sh2.session.fetch_add(1, Ordering::SeqCst) + 1;
+                sh2.fps.store(PREVIEW_FPS_DEFAULT, Ordering::SeqCst);
                 sh2.connected.store(true, Ordering::SeqCst);
                 sh2.cv.notify_all();
                 let _ = s.set_nodelay(true);
                 let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+                // 011:接続した側から {"fps":N} の行が来たら頻度を変える(0〜10。知らない行は無視)
+                if let Ok(rs) = s.try_clone() {
+                    let shr = sh2.clone();
+                    thread::spawn(move || {
+                        let mut rd = BufReader::new(rs);
+                        let mut buf = Vec::new();
+                        loop {
+                            buf.clear();
+                            match rd.read_until(b'\n', &mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                            if shr.session.load(Ordering::SeqCst) != id {
+                                break;
+                            }
+                            let line = String::from_utf8_lossy(&buf);
+                            if let Some(f) = serde_json::from_str::<serde_json::Value>(line.trim()).ok().and_then(|v| v.get("fps").and_then(|x| x.as_f64())) {
+                                let f = f.clamp(0.0, PREVIEW_FPS_DEFAULT as f64).round() as u32;
+                                shr.fps.store(f, Ordering::SeqCst);
+                            }
+                        }
+                    });
+                }
                 let sh = sh2.clone();
                 thread::spawn(move || {
                     let mut last = 0u64;
@@ -244,6 +279,14 @@ impl Preview {
 
     pub fn connected(&self) -> bool {
         self.sh.connected.load(Ordering::SeqCst)
+    }
+
+    /// 011:プレビューを取る間隔(秒)。接続した側が 0 を選んだら None(取らない)
+    pub fn interval(&self) -> Option<f64> {
+        match self.sh.fps.load(Ordering::SeqCst) {
+            0 => None,
+            f => Some(1.0 / f as f64),
+        }
     }
 
     /// 幅・高さ・画素(RGBA8)を 1 枚として置く

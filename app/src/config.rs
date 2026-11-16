@@ -35,6 +35,8 @@ pub struct Config {
     pub engine_port: u16,
     pub preview_port: u16,
     pub library_open: bool,
+    /// 011:出力プレビューの頻度(1 秒あたり。0 = オフ / 5 / 10)
+    pub preview_fps: u32,
     /// 古い設定にあった番号(既定の入力として読んだことを画面に出す。保存しない)
     #[serde(skip)]
     pub legacy_device: Option<String>,
@@ -55,6 +57,7 @@ impl Default for Config {
             engine_port: 0,
             preview_port: 0,
             library_open: true,
+            preview_fps: 5,
             legacy_device: None,
         }
     }

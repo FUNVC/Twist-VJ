@@ -5,6 +5,9 @@ mod bg;
 mod config;
 mod engine;
 mod fake;
+mod pace;
+mod perf;
+mod preview_gpu;
 mod protocol;
 mod tokens;
 mod tools;
@@ -47,6 +50,12 @@ pub struct Args {
     /// 確かめる用:ホバー中のクリップ・メニューを開いたクリップ(レイヤーID:番号)
     pub hover_clip: Option<(String, usize)>,
     pub clip_menu: Option<(String, usize)>,
+    /// 011:計測の行(10 秒ごと)を書くファイル
+    pub perf_log: Option<PathBuf>,
+    /// 011:比べる用。描き直しを減らす工夫を切る(011 より前の動き)
+    pub no_pace: bool,
+    /// 011:確かめる用。2 秒ごとにクリップの起動と不透明度の変更を交互に行い、反応を測る
+    pub test_ops: bool,
 }
 
 const USAGE: &str = "使い方: app.exe [オプション]
@@ -68,10 +77,14 @@ const USAGE: &str = "使い方: app.exe [オプション]
   --show-close-bar        閉じるときの確認の帯を出した状態で始める
   --hover-clip <ID:番号>  そのクリップにホバーしている状態で始める(--clip-menu <ID:番号> で右クリックのメニュー)
   --stop-engine-on-exit   終わるときにエンジンも止める
+  --perf-log <ファイル>   操作画面の計測(描画の回数など)を 10 秒ごとに書く
+  --no-pace               描き直しを減らす工夫を切る(比べる用)
+  --test-ops              2 秒ごとにクリップの起動と不透明度の変更を交互に行う(反応を測る用)
   --help                  これを出して終わる
 環境変数:
   APP_DATA_DIR            設定とデータの置き場所(既定は %LOCALAPPDATA%\\vj-preview)
   ENGINE_BIN_DIR / ENGINE_PLAYER / ENGINE_MATCHER / ENGINE_BUILDER / ENGINE_FFMPEG
+  ENGINE_PLAYER_ARGS      エンジンに足す引数(確かめる用。例 --gpu low)
 ";
 
 /// 窓を開かずに文字を出して終わる(GUI の実行ファイルなので、呼び出したコンソールにつなぐ)
@@ -145,6 +158,9 @@ fn parse_args() -> Args {
             "--show-close-bar" => a.show_close_bar = true,
             "--hover-clip" => a.hover_clip = next(&mut i).as_deref().and_then(parse_clip_ref),
             "--clip-menu" => a.clip_menu = next(&mut i).as_deref().and_then(parse_clip_ref),
+            "--perf-log" => a.perf_log = next(&mut i).map(PathBuf::from),
+            "--no-pace" => a.no_pace = true,
+            "--test-ops" => a.test_ops = true,
             "--size" => {
                 if let Some(s) = next(&mut i) {
                     if let Some((w, h)) = s.split_once('x') {
@@ -254,6 +270,8 @@ pub enum Msg {
     RefreshDevices,
     SetDisplay(usize),
     SetFullscreen(bool),
+    /// 011:出力プレビューの頻度(0 = オフ / 5 / 10)
+    PreviewFps(u32),
     ApplyRestart,
     RebuildLibrary,
     StopEngine,
@@ -333,13 +351,32 @@ pub struct App {
     pub opacity_local: HashMap<String, (f32, Instant)>,
     pub thumbs: HashMap<String, image::Handle>,
     pub thumb_req: HashSet<String>,
+    /// 画面写真(tiny-skia)のときだけ使うプレビューの画像
     pub preview: Option<image::Handle>,
+    /// 011:プレビューの絵(同じテクスチャに書き換えて描く)
+    pub preview_frame: Option<std::sync::Arc<preview_gpu::Frame>>,
+    pub preview_ver: u64,
+    /// 011:見つからないファイル(2 秒ごとに調べ直す。画面を組み立てるたびにディスクを見ない)
+    pub missing: HashSet<String>,
+    /// 011:照合の側のログの最後の行(2 秒ごと)
+    pub matcher_last: String,
+    /// 011:変更があった時刻(セットの保存をまとめる)
+    pub dirty_at: Option<Instant>,
+    /// 011:操作の反応(押してから state に反映されるまで)を測る
+    pub pending_trigger: Option<(String, String, Instant)>,
+    pub pending_opacity: Option<(String, f32, Instant)>,
+    pub lat_clip: Vec<f64>,
+    pub lat_opacity: Vec<f64>,
+    pub test_ops_at: Instant,
+    pub test_n: u32,
     pub closing: bool,
     pub started: Instant,
     pub shot_requested: bool,
     pub modifiers: keyboard::Modifiers,
     pub now: Instant,
     pub win_width: f32,
+    /// 011:操作画面の計測(10 秒ごと)
+    pub perf: perf::Rates,
 }
 
 const REANALYSIS_CHOICES: [u32; 3] = [0, 15, 30];
@@ -400,15 +437,29 @@ impl App {
             thumbs: HashMap::new(),
             thumb_req: HashSet::new(),
             preview: None,
+            preview_frame: None,
+            preview_ver: 0,
+            missing: HashSet::new(),
+            matcher_last: String::new(),
+            dirty_at: None,
+            pending_trigger: None,
+            pending_opacity: None,
+            lat_clip: vec![],
+            lat_opacity: vec![],
+            test_ops_at: now,
+            test_n: 0,
             closing: args_show_close,
             started: now,
             shot_requested: false,
             modifiers: keyboard::Modifiers::default(),
             now,
             win_width: 1600.0,
+            perf: perf::Rates::default(),
         };
         app.refresh_library_list();
         app.refresh_counts();
+        pace::set_preview_fps(app.cfg.preview_fps);
+        app.refresh_missing();
         // エンジン
         let fake_port = app.args.fake.then(|| fake::spawn(app.args.fake_state == "locked"));
         let mut opts = app.engine_opts();
@@ -427,6 +478,77 @@ impl App {
             app.devices_state = Some(Ok(()));
         }
         (app, Task::none())
+    }
+
+    /// 計測の行に足す(エンジンの数、操作の反応)
+    fn perf_extra(&self) -> String {
+        let med = |v: &[f64]| -> String {
+            if v.is_empty() {
+                return "—".into();
+            }
+            let mut v = v.to_vec();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            format!("中央 {:.0} ms・最大 {:.0} ms({} 件)", v[v.len() / 2], v[v.len() - 1], v.len())
+        };
+        let eng = match self.st.as_ref().map(|s| &s.output) {
+            Some(o) => format!(
+                " / エンジン {:.0} fps・間隔 95% {} ms・間に合わない {}・デコード待ち {}",
+                o.fps.unwrap_or(0.0),
+                o.frame_ms_p95.map(|x| format!("{x:.1}")).unwrap_or("—".into()),
+                o.late_frames_10s.map(|x| x.to_string()).unwrap_or("—".into()),
+                o.decode_stalls_10s.map(|x| x.to_string()).unwrap_or("—".into())
+            ),
+            None => String::new(),
+        };
+        format!(
+            "{eng} / 反応 クリップ {} / 不透明度 {} / プレビュー 書き換え {}・テクスチャ作成 {} / 前面 {}・最小化 {}・操作中 {}",
+            med(&self.lat_clip),
+            med(&self.lat_opacity),
+            preview_gpu::UPLOADS.load(std::sync::atomic::Ordering::Relaxed),
+            preview_gpu::TEXTURES.load(std::sync::atomic::Ordering::Relaxed),
+            pace::focused(),
+            pace::minimized(),
+            pace::active()
+        )
+    }
+
+    /// 011:確かめる用の操作(クリップの起動と不透明度を交互に)。操作中として扱う
+    fn test_op(&mut self) {
+        let Some(l) = self.set.layers.iter().find(|l| l.id != "auto" && l.clips.len() >= 2).map(|l| l.id.clone()) else { return };
+        pace::input();
+        let n = self.test_n;
+        self.test_n += 1;
+        if n % 2 == 0 {
+            self.trigger(&l, ((n / 2) % 2) as usize);
+        } else {
+            let v = if (n / 2) % 2 == 0 { 0.3 } else { 0.6 };
+            let _ = self.handle(Msg::Opacity(l, v));
+        }
+    }
+
+    /// 011:押してから state に反映されるまで(クリップの起動・不透明度)
+    fn measure_reaction(&mut self, s: &State) {
+        if let Some((l, f, t)) = &self.pending_trigger {
+            if s.layers.iter().any(|x| x.id == *l && x.file.as_deref().map(norm).as_deref() == Some(f.as_str())) {
+                self.lat_clip.push(t.elapsed().as_secs_f64() * 1000.0);
+                self.pending_trigger = None;
+            } else if t.elapsed().as_secs() > 5 {
+                self.pending_trigger = None;
+            }
+        }
+        if let Some((l, v, t)) = &self.pending_opacity {
+            if s.layers.iter().any(|x| x.id == *l && (x.opacity - v).abs() < 0.005) {
+                self.lat_opacity.push(t.elapsed().as_secs_f64() * 1000.0);
+                self.pending_opacity = None;
+            } else if t.elapsed().as_secs() > 5 {
+                self.pending_opacity = None;
+            }
+        }
+        for v in [&mut self.lat_clip, &mut self.lat_opacity] {
+            if v.len() > 200 {
+                v.drain(..100);
+            }
+        }
     }
 
     fn engine_opts(&self) -> engine::Opts {
@@ -501,6 +623,7 @@ impl App {
             if !self.lib.building {
                 self.lib_songs = tools::library_files(&self.paths.library).len();
             }
+            self.refresh_missing();
         }
         let silent = self.st.as_ref().is_some_and(|s| s.matcher.alive && s.matcher.level_db.is_some_and(|d| d < -55.0));
         if !silent {
@@ -508,6 +631,26 @@ impl App {
         } else if self.silent_since.is_none() {
             self.silent_since = Some(Instant::now());
         }
+    }
+
+    /// 011:クリップ・MV のファイルがあるか、照合の側のログの最後の行(画面を組み立てるときにディスクを見ないため)
+    fn refresh_missing(&mut self) {
+        if self.args.fake {
+            return;
+        }
+        let mut files: Vec<&str> = self.set.layers.iter().flat_map(|l| l.clips.iter().map(|c| c.file.as_str())).collect();
+        if let Some(f) = self.st.as_ref().and_then(|s| s.mat.file.as_deref()) {
+            files.push(f);
+        }
+        self.missing = files.into_iter().filter(|f| !Path::new(f).is_file()).map(|f| f.to_string()).collect();
+        if self.st.as_ref().is_some_and(|s| !s.matcher.alive) {
+            let log = config::data_dir().join("matcher.log");
+            self.matcher_last = std::fs::read(&log).ok().map(|b| String::from_utf8_lossy(&b).lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").to_string()).unwrap_or_default();
+        }
+    }
+
+    pub fn is_missing(&self, f: &str) -> bool {
+        self.missing.contains(f)
     }
 
     pub fn first_run(&self) -> bool {
@@ -613,6 +756,7 @@ impl App {
 
     fn mark_dirty(&mut self) {
         self.dirty = true;
+        self.dirty_at.get_or_insert_with(Instant::now);
     }
 
     fn save_set(&mut self) {
@@ -627,9 +771,12 @@ impl App {
         }
     }
 
-    fn auto_save(&mut self) {
-        // 本番中に失わないよう、変更はすぐ書く(未保存の印は「名前をつけて保存」していないことではなく、書けなかったときだけ)
-        if self.dirty {
+    fn auto_save(&mut self, force: bool) {
+        // 本番中に失わないよう、変更はすぐ書く(未保存の印は「名前をつけて保存」していないことではなく、書けなかったときだけ)。
+        // 011:フェーダーを動かしている間に毎回ディスクに書かないよう、最初の変更から 1 秒まとめて書く
+        let due = force || pace::disabled() || self.dirty_at.is_some_and(|t| t.elapsed().as_millis() >= 1000);
+        if self.dirty && due {
+            self.dirty_at = None;
             if self.set.save(&self.set_path).is_ok() {
                 self.dirty = false;
                 if self.cfg.last_set.as_ref() != Some(&self.set_path) {
@@ -750,6 +897,7 @@ impl App {
     fn trigger(&mut self, layer: &str, idx: usize) {
         let Some(c) = self.set_layer(layer).and_then(|l| l.clips.get(idx)).cloned() else { return };
         engine::send(cmd::trigger_clip(layer, &c.file, c.looped, c.speed));
+        self.pending_trigger = Some((layer.to_string(), norm(&c.file), Instant::now()));
         self.flash = Some((layer.to_string(), idx, Instant::now()));
         if let Some(l) = self.set_layer_mut(layer) {
             l.playing = Some(idx);
@@ -781,8 +929,26 @@ impl App {
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        perf::UPDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !matches!(msg, Msg::Bg(_) | Msg::Win(_) | Msg::Shot(_)) {
+            pace::input();
+        }
+        match &msg {
+            Msg::Bg(Bg::Tick) => perf::MSG_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            Msg::Bg(Bg::Line(Incoming::State(_))) => perf::MSG_STATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            Msg::Bg(Bg::Preview { .. }) => perf::MSG_PREVIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            _ => 0,
+        };
         let t = self.handle(msg);
-        self.auto_save();
+        self.auto_save(false);
+        // 押した印・ドラッグなど、短い動きが画面にある間は時計を細かくする
+        let anim = self.dragging.is_some()
+            || self.flash.as_ref().is_some_and(|(_, _, t)| t.elapsed().as_millis() < 300)
+            || self.key_flash.as_ref().is_some_and(|(_, t)| t.elapsed().as_millis() < 300)
+            || self.opacity_local.values().any(|(_, t)| t.elapsed().as_millis() < 800)
+            || self.args.screenshot.is_some()
+            || self.args.exit_after.is_some_and(|x| self.started.elapsed().as_secs_f64() > x - 1.0);
+        pace::set_animating(anim);
         t
     }
 
@@ -791,7 +957,16 @@ impl App {
             Msg::Bg(ev) => return self.on_bg(ev),
             Msg::Key(ev) => return self.on_key(ev),
             Msg::Win(ev) => match ev {
-                window::Event::Resized(sz) => self.win_width = sz.width,
+                window::Event::Resized(sz) => {
+                    // 最小化すると大きさが 0 で届く(011:最小化中はプレビューを受け取らない・描き直しを減らす)
+                    let min = sz.width < 1.0 || sz.height < 1.0;
+                    pace::set_minimized(min);
+                    if !min {
+                        self.win_width = sz.width;
+                    }
+                }
+                window::Event::Focused => pace::set_focused(true),
+                window::Event::Unfocused => pace::set_focused(false),
                 window::Event::Opened { size, .. } => self.win_width = size.width,
                 window::Event::FileDropped(p) => {
                     let target = self
@@ -813,12 +988,14 @@ impl App {
                 self.closing = true;
             }
             Msg::CloseKeepEngine => {
+                self.auto_save(true);
                 if !self.args.fake {
                     self.cfg.save();
                 }
                 return iced::exit();
             }
             Msg::CloseStopEngine => {
+                self.auto_save(true);
                 engine::control(engine::Ctl::Stop);
                 self.cfg.save();
                 // 止めるのを待ってから閉じる(quit を送り、3 秒で強制終了)
@@ -887,6 +1064,15 @@ impl App {
                 self.cfg.save();
                 engine::send(cmd::set_output(self.cfg.display, f));
             }
+            Msg::PreviewFps(f) => {
+                self.cfg.preview_fps = f;
+                self.cfg.save();
+                pace::set_preview_fps(f);
+                if f == 0 {
+                    self.preview_frame = None;
+                    self.preview = None;
+                }
+            }
             Msg::ApplyRestart => {
                 self.cfg.save();
                 self.restart_engine(None);
@@ -929,6 +1115,8 @@ impl App {
             }
             Msg::Opacity(l, v) => {
                 self.opacity_local.insert(l.clone(), (v, Instant::now()));
+                // 最後に動かしてから、エンジンの state に反映されるまでを測る
+                self.pending_opacity = Some((l.clone(), v, Instant::now()));
                 engine::send(cmd::set_opacity(&l, v));
                 if let Some(s) = self.set_layer_mut(&l) {
                     s.opacity = v;
@@ -1055,6 +1243,7 @@ impl App {
 
     /// 確かめる用の終わり方(--screenshot / --exit-after)
     fn test_exit(&mut self) -> Task<Msg> {
+        self.auto_save(true);
         if self.args.stop_engine_on_exit {
             let (tx, rx) = std::sync::mpsc::channel();
             engine::control(engine::Ctl::StopAndNotify(tx));
@@ -1068,6 +1257,11 @@ impl App {
             Bg::Tick => {
                 self.now = Instant::now();
                 self.poll();
+                self.perf = perf::snapshot(|| self.perf_extra());
+                if self.args.test_ops && self.connected() && self.test_ops_at.elapsed().as_secs_f64() >= 2.0 {
+                    self.test_ops_at = Instant::now();
+                    self.test_op();
+                }
                 if let Some((_, t)) = &self.error {
                     if t.elapsed().as_secs() > 15 {
                         self.error = None;
@@ -1121,6 +1315,7 @@ impl App {
                 }
                 Incoming::State(s) => {
                     let first_file = s.mat.file.clone();
+                    self.measure_reaction(&s);
                     self.st = Some(*s);
                     self.st_at = Instant::now();
                     if self.need_sync {
@@ -1243,7 +1438,15 @@ impl App {
             Bg::Thumb { file, w, h, rgba } => {
                 self.thumbs.insert(file, image::Handle::from_rgba(w, h, rgba));
             }
-            Bg::Preview { w, h, rgba } => self.preview = Some(image::Handle::from_rgba(w, h, rgba)),
+            Bg::Preview { w, h, rgba } => {
+                if self.args.screenshot.is_some() {
+                    // 画面写真は tiny-skia で描くので、画像の部品を使う
+                    self.preview = Some(image::Handle::from_rgba(w, h, rgba));
+                } else {
+                    self.preview_ver += 1;
+                    self.preview_frame = Some(std::sync::Arc::new(preview_gpu::Frame { version: self.preview_ver, w, h, rgba }));
+                }
+            }
         }
         Task::none()
     }
@@ -1305,7 +1508,15 @@ impl App {
             window::events().map(|(_, e)| Msg::Win(e)),
             window::close_requests().map(|_| Msg::CloseRequested),
             iced::event::listen_with(|e, _, _| match e {
-                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Msg::DragEnd),
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                    pace::input();
+                    Some(Msg::DragEnd)
+                }
+                // 011:入力の時刻だけ覚える(知らせは出さないので描き直しは起きない)
+                iced::Event::Mouse(_) | iced::Event::Keyboard(_) | iced::Event::Touch(_) => {
+                    pace::input();
+                    None
+                }
                 _ => None,
             }),
         ])
@@ -1366,6 +1577,9 @@ fn main() -> iced::Result {
         config::NO_SAVE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     bg::init();
+    perf::init(args.perf_log.clone());
+    pace::set_disabled(args.no_pace);
+    let no_pace = args.no_pace;
     let size = args.size;
     let scale = args.scale;
     let a2 = args.clone();
@@ -1380,6 +1594,7 @@ fn main() -> iced::Result {
         .window_size(iced::Size::new(size.0, size.1))
         .exit_on_close_request(false)
         .scale_factor(move |_: &App| scale)
-        .antialiasing(true);
+        // 011:MSAA は使わない(使っている部品がなく、内蔵 GPU のメモリ帯域を食うだけ)。--no-pace のときは 011 より前のまま
+        .antialiasing(no_pace);
     ui_kit::setup(app).run()
 }

@@ -135,16 +135,21 @@ impl Supervisor {
             self.set_status(Conn::Stopped);
         }
         let mut last_tick = Instant::now();
+        let mut last_ui_tick = Instant::now();
         loop {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(c) => self.handle(c),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+            // 接続の見張りは 100 ms ごと。画面への時計(Bg::Tick)は操作画面の状態に合わせた間隔で(011:描き直しを減らす)
             if last_tick.elapsed() >= Duration::from_millis(100) {
                 last_tick = Instant::now();
-                bg::send(Bg::Tick);
                 self.poll();
+            }
+            if last_ui_tick.elapsed() >= crate::pace::tick_interval() {
+                last_ui_tick = Instant::now();
+                bg::send(Bg::Tick);
             }
         }
     }
@@ -312,6 +317,7 @@ impl Supervisor {
         std::thread::spawn(move || {
             let mut rd = BufReader::new(r);
             let mut buf = Vec::new();
+            let mut gate = StateGate::default();
             loop {
                 buf.clear();
                 match rd.by_ref().take(16 << 20).read_until(b'\n', &mut buf) {
@@ -320,6 +326,14 @@ impl Supervisor {
                         last.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                         let line = String::from_utf8_lossy(&buf);
                         if let Some(m) = protocol::parse_line(&line) {
+                            match &m {
+                                protocol::Incoming::Hello { .. } => gate = StateGate::default(),
+                                protocol::Incoming::State(s) if !gate.pass(s) => {
+                                    crate::perf::STATE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                _ => {}
+                            }
                             bg::send(Bg::Line(m));
                         }
                     }
@@ -385,6 +399,10 @@ impl Supervisor {
         if !o.fullscreen {
             cmd.arg("--window");
         }
+        // 確かめるとき用(例:--priority normal --offscreen)
+        if let Ok(extra) = std::env::var("ENGINE_PLAYER_ARGS") {
+            cmd.args(extra.split_whitespace());
+        }
         cmd.env("FFMPEG", &o.ffmpeg);
         if o.device.trim().is_empty() {
             cmd.env_remove("MATCHER_DEVICE");
@@ -412,6 +430,41 @@ impl Supervisor {
                 self.hold_until = Instant::now() + Duration::from_secs(5);
             }
         }
+    }
+}
+
+/// 011:届いた state を画面に渡すかを決める(表示が変わらないものは渡さない。渡さなければ描き直しも起きない)
+#[derive(Default)]
+struct StateGate {
+    major: String,
+    minor: String,
+    sent: Option<Instant>,
+}
+
+impl StateGate {
+    fn pass(&mut self, s: &protocol::State) -> bool {
+        if crate::pace::disabled() {
+            return true;
+        }
+        let (major, minor) = protocol::view_keys(s);
+        let since = self.sent.map(|t| t.elapsed());
+        let ok = if self.sent.is_none() || major != self.major {
+            true
+        } else if minor != self.minor {
+            match crate::pace::state_interval() {
+                Some(iv) => since.is_some_and(|d| d >= iv),
+                None => since.is_some_and(|d| d >= crate::pace::STATE_KEEPALIVE),
+            }
+        } else {
+            // 何も変わらなくても、ときどきは渡す(知らせの帯の時間など)
+            since.is_some_and(|d| d >= crate::pace::STATE_KEEPALIVE)
+        };
+        if ok {
+            self.major = major;
+            self.minor = minor;
+            self.sent = Some(Instant::now());
+        }
+        ok
     }
 }
 

@@ -10,6 +10,7 @@
 | `product/verification.md` | 技術検証ステップ |
 | `product/decisions.md` | v1 から変わらない決定事項 |
 | `product/changes-from-v1.md` | v1 から変わったこと |
+| `product/operation-guide.md` | 使い方の手引き(本番で重くしないために) |
 | `product/open-questions.md` | 未決事項 |
 | `architecture/stack.md` | 技術スタック |
 | `architecture/tech-notes.md` | 技術メモ(性能、スレッド、時計) |

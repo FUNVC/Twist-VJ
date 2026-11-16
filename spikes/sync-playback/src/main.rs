@@ -7,9 +7,11 @@ mod data;
 mod live;
 mod decoder;
 mod play;
+mod perf;
 mod player;
 mod score;
 mod sync;
+mod winproc;
 
 use player::PlayerCfg;
 use std::path::PathBuf;
@@ -37,7 +39,11 @@ live:
   --exit-after 秒       この秒数で自動的に閉じる
   --latency-ms 0        遅延補正
   --control-port N      UI との制御の口(127.0.0.1。0 なら空きを選び CONTROL_PORT=<番号> を標準エラーに書く。008)
-  --preview-port N      出力プレビューの口(幅 320 の RGBA8 を 1 秒に約 10 回)
+  --preview-port N      出力プレビューの口(幅 320 の RGBA8 を 1 秒に約 10 回。接続した側が fps を書いた JSON の行を送ると頻度を変える)
+  --gpu high|low|<名前の一部>  使う GPU(既定 high = 高性能な GPU。low = 省電力(内蔵 GPU)。起動時に一覧が出る。011)
+  --priority above|high|normal  エンジンと ffmpeg の優先度(既定 above = CPU・GPU の優先度を通常より上にし、省電力の調整を切る。normal = 何もしない。011)
+  --offscreen           合成を一度オフスクリーンに描いてから画面に出す(011 より前の描き方。比べる用)
+  (計測:10 秒ごとに標準エラーへ「計測(直近10秒)」の行。state.output にも frame_ms_p95 などを足す)
   (live の既定:--theta 8 --lose-theta 5 --lose-sec 3 --settle-n 5 --reanalysis-n 5 --interval 15 --absorb-sec 2)
 
 共通:
@@ -75,7 +81,7 @@ struct Args {
     kv: Vec<(String, Option<String>)>,
 }
 
-const FLAGS: [&str; 10] = ["--fast", "--dump", "--mute", "--fullscreen", "--help", "--window", "--list-displays", "--status", "--inject-errors", "--version"];
+const FLAGS: [&str; 11] = ["--fast", "--dump", "--mute", "--fullscreen", "--help", "--window", "--list-displays", "--status", "--inject-errors", "--version", "--offscreen"];
 
 impl Args {
     fn parse(v: Vec<String>) -> Args {
@@ -261,7 +267,7 @@ fn real_main() -> Result<(), String> {
         }
         "live" => {
             let mut known = COMMON.to_vec();
-            known.extend(["--window", "--display", "--list-displays", "--status", "--stale-sec", "--exit-after", "--latency-ms", "--interval", "--from-cmd", "--control-port", "--preview-port"]);
+            known.extend(["--window", "--display", "--list-displays", "--status", "--stale-sec", "--exit-after", "--latency-ms", "--interval", "--from-cmd", "--control-port", "--preview-port", "--gpu", "--priority", "--offscreen"]);
             a.check(&known)?;
             // 003 の数値で推した設定を live の既定にする(引数で上書きできる)
             let d = |k: &str, v: f64| a.f(k, v);
@@ -284,6 +290,9 @@ fn real_main() -> Result<(), String> {
                 from_cmd: a.get("--from-cmd").map(|s| s.to_string()),
                 control_port: a.get("--control-port").map(|s| s.parse::<u16>()).transpose().map_err(|_| "--control-port は番号")?,
                 preview_port: a.get("--preview-port").map(|s| s.parse::<u16>()).transpose().map_err(|_| "--preview-port は番号")?,
+                gpu: a.get("--gpu").unwrap_or("high").to_string(),
+                priority: a.get("--priority").unwrap_or("above").to_string(),
+                offscreen: a.has("--offscreen"),
             };
             eprintln!("{}", header(&params, &pcfg, "-"));
             live::run(params, pcfg, cfg)?;
