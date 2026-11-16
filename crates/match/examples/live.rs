@@ -8,7 +8,11 @@
 //!
 //! 出力(標準出力。docs/tasks/005-live-quick-build.md の「プロセス間の約束」):
 //!   {"t": 入力開始からの秒, "epoch": その最後のサンプルがマイクに入った UNIX 秒,
-//!    "cands": [{"song", "file", "pos", "speed", "conf"}, ...最大 3]}
+//!    "cands": [{"song", "file", "pos", "speed", "conf"}, ...最大 3],
+//!    "tempo": {"bpm", "beat_epoch", "conf"} または null}
+//!   tempo は docs/architecture/control-protocol.md の「追加 v1.1」。照合が当たっているかに関係なく常に解析する
+//!   (matcher::TempoTracker)。beat_epoch は拍の頭の 1 つ(その行の最後のサンプル以前で最も新しいもの)の音の位置を
+//!   epoch と同じ直線で UNIX 秒に直したもの。決まるまで(最初の 3〜5 秒)と長い無音のあとは null。
 //!   chunk 秒(既定 0.5)の塊を処理するたびに 1 行(候補がなくても)。ログ・警告は標準エラーだけに書く。
 //!
 //! epoch の求め方
@@ -31,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use matcher::dsp::Resampler;
-use matcher::{Library, Method, StreamingMatcher, SR};
+use matcher::{Library, Method, StreamingMatcher, TempoTracker, SR};
 
 fn log(msg: &str) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -110,6 +114,8 @@ struct Engine {
     method: Method,
     n_chunk: usize,
     matcher: StreamingMatcher,
+    /// テンポの解析(照合と同じ音を同じ順に入れる。照合器と一緒に作り直す)
+    tempo: TempoTracker,
     /// matcher を作り直したときの時刻のずれ
     t_base: f64,
     pending: Vec<f32>,
@@ -124,6 +130,7 @@ impl Engine {
     fn new(lib: Arc<Library>, method: Method, chunk: f64) -> Self {
         Self {
             matcher: StreamingMatcher::new(lib.clone(), method),
+            tempo: TempoTracker::new(),
             lib,
             method,
             n_chunk: (chunk * SR as f64).round() as usize,
@@ -166,8 +173,32 @@ impl Engine {
                 Vec::new()
             }
         };
+        let tr = &mut self.tempo;
+        let tempo = match catch_unwind(AssertUnwindSafe(|| tr.push(c))) {
+            Ok(e) => e,
+            Err(_) => {
+                log("テンポの解析で例外(作り直す)");
+                self.tempo = TempoTracker::new();
+                None
+            }
+        };
         let t = self.t_pushed();
         let ep = epoch_of_t(t);
+        // 拍の頭の時刻は、照合と同じ時計(epoch)に、音の位置から直す(処理にかかった時間は入らない)
+        let tempo_json = match tempo {
+            Some(e) => {
+                let tb = self.t_base + e.beat_sample / SR as f64;
+                match epoch_of_t(tb) {
+                    Some(be) => format!(
+                        "{{\"bpm\": {}, \"beat_epoch\": {be:.6}, \"conf\": {}}}",
+                        common::num(e.bpm, 2),
+                        common::num(e.conf, 2)
+                    ),
+                    None => "null".into(),
+                }
+            }
+            None => "null".into(),
+        };
         let cands: Vec<String> = est
             .iter()
             .take(3)
@@ -187,11 +218,12 @@ impl Engine {
         let peak = c.iter().fold(0.0f32, |p, v| p.max(v.abs())) as f64;
         let level_db = 20.0 * (peak + 1e-12).log10();
         let line = format!(
-            "{{\"t\": {}, \"epoch\": {}, \"level_db\": {}, \"cands\": [{}]}}\n",
+            "{{\"t\": {}, \"epoch\": {}, \"level_db\": {}, \"cands\": [{}], \"tempo\": {}}}\n",
             common::num(t, 4),
             ep.map(|e| format!("{e:.6}")).unwrap_or_else(|| "null".into()),
             common::num(level_db.max(-120.0), 1),
-            cands.join(", ")
+            cands.join(", "),
+            tempo_json
         );
         let mut out = std::io::stdout().lock();
         if out.write_all(line.as_bytes()).and_then(|_| out.flush()).is_err() {
@@ -213,6 +245,7 @@ impl Engine {
 
     fn reset_matcher(&mut self, t_now: f64) {
         self.matcher = StreamingMatcher::new(self.lib.clone(), self.method);
+        self.tempo = TempoTracker::new();
         self.t_base = t_now;
         self.pending.clear();
     }
@@ -234,8 +267,10 @@ impl Engine {
         if n > 0 {
             let z = vec![0.0f32; n as usize];
             let m = &mut self.matcher;
+            let tr = &mut self.tempo;
             if catch_unwind(AssertUnwindSafe(|| {
                 m.push(&z);
+                tr.push(&z);
             }))
             .is_err()
             {

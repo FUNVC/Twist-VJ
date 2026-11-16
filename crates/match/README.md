@@ -23,6 +23,9 @@ cargo run --release -p matcher --example compare -- <結果.jsonl> <Python の�
 target\release\examples\live.exe --list-devices
 target\release\examples\live.exe <照合データのフォルダ> [--device 番号|名前の一部] [--channel 1|2|mean] [--method A]
 target\release\examples\live.exe <照合データのフォルダ> --simulate <テスト音声.wav> [--limit 秒]
+
+# テンポの解析だけをファイルで(実時間を待たない)。時刻ごとの BPM を tsv に、truth.json があれば区間ごとの表を標準出力に
+cargo run --release -p matcher --example tempo_scan -- <テスト音声> [--out 結果.tsv] [--truth truth.json] [--chunk 0.5] [--limit 秒]
 ```
 
 - `run_match` のテスト音声は `.wav`(scipy の `resample_poly` と同じ式で 16 kHz に)、`.f32`(16 kHz モノラル f32le。
@@ -33,6 +36,21 @@ target\release\examples\live.exe <照合データのフォルダ> --simulate <�
   `--fallback-after 10`(指定した・使っていたデバイスが見つからないまま、この回数失敗したら既定の入力に切り替える)、
   `--duration 秒`(確認用)、`--stat-every 10`(状態を標準エラーに書く間隔)
 - `live` の標準出力は JSON の行だけ。ログ・警告・状態は標準エラー
+- `live` の行には `"tempo": {"bpm", "beat_epoch", "conf"}`(`docs/architecture/control-protocol.md` の「追加 v1.1」)が付く。
+  決まるまで(周期のはっきりした音が 3〜5 秒続くまで)と 10 秒を超える無音のあとは `null`
+
+## テンポの解析(`src/tempo.rs`)
+
+`TempoTracker::push(&chunk16k) -> Option<TempoEstimate { bpm, beat_sample, conf }>`。0.5 秒ごとに呼ぶ前提。照合とは独立で、照合が当たっているかに関係なく動く。
+
+- 方式:10 ms 刻みのスペクトルフラックス(低域 〜190 Hz と中域 190 Hz〜4 kHz を別にならして足す)→ 時定数 4 秒で忘れる自己相関 →
+  70〜180 BPM を 120 BPM 付近を好む重みで選ぶ。いまの値の ±4% は細かく追い(なめらかに寄せる)、遠い値(倍・半分・3/4 など)へは、
+  はっきり強い状態が 3 回(1.5 秒)続いたときだけ乗り換える。拍の頭は直近 4 秒の櫛で測り、近い測定には少しずつ寄せ、
+  周期の 12% より遠い測定は同じずれが 6 回(3 秒)続いたときだけ移る
+- `beat_sample` は push した通しのサンプル番号(最後のサンプル以前で最も新しい拍)。呼ぶ側が自分の時計に直す(`live` は `epoch` と同じ直線)
+- `conf`:自己相関の山の高さから。無音(直近 1 秒が -60 dBFS 未満)では 0。周期性が弱いとき(話し声・雑音)は BPM を動かさず 0 付近
+- 重さ:1 コアで実時間の約 0.07%(0.5 秒の塊あたり 約 0.35 ms)
+- 単体テストは合成したドラム・クリック・雑音だけを使う
 
 ## ハッシュの種類(`build_library --hash`)
 
