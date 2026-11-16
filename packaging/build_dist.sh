@@ -6,7 +6,7 @@ REPO=/mnt/g/vj
 OUT=/mnt/g/vj-work/dist
 STAGE=$OUT/stage
 FF=${1:-"/mnt/c/Users/husay/AppData/Local/Microsoft/WinGet/Packages/Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe/ffmpeg-9.0.2-full_build/bin/ffmpeg.exe"}
-VER="$(date +%Y%m%d-%H%M)-$(git -C $REPO rev-parse --short HEAD)"
+VER="${VJ_VERSION:-$(date +%Y%m%d-%H%M)-$(git -C $REPO rev-parse --short HEAD)}"
 CARGO='%USERPROFILE%\.cargo\bin\cargo.exe'
 # ノートPCに VC++ ランタイムがなくても動くよう、ランタイムを実行ファイルに含める
 ENVS='set RUSTFLAGS=-C target-feature=+crt-static&& set CARGO_TARGET_DIR=G:\vj-work\dist-target&&'
