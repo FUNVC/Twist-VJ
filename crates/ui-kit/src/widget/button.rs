@@ -1,7 +1,7 @@
 //! Button(Primary / Secondary / Ghost / Danger)。Figma 2005:44
 
 use iced::widget::{button as iced_button, row, text::IntoFragment, Button};
-use iced::{Alignment, Background, Color, Theme};
+use iced::{Alignment, Background, Color, Length, Theme};
 
 use super::{outline, px, rounded};
 use crate::icon::{self, Icon};
@@ -22,7 +22,8 @@ pub enum Variant {
 
 /// ボタン(高さ size/control-md)。`.on_press(msg)` をつけて使う。
 pub fn button<'a, Message: 'a>(label: impl IntoFragment<'a>, variant: Variant) -> Button<'a, Message> {
-    iced_button(text::LABEL.text(label).align_y(Alignment::Center))
+    // iced のボタンは中身を上詰めで置くので、中身をボタンの高さいっぱいにして縦の中央にそろえる
+    iced_button(text::LABEL.text(label).height(Length::Fill).align_y(Alignment::Center))
         .height(px(dim::SIZE_CONTROL_MD))
         .padding([0.0, dim::SPACING_12])
         .style(button_style(variant, false))
@@ -38,6 +39,7 @@ pub fn icon_button<'a, Message: 'a>(
     iced_button(
         row![icon::view(icon, dim::SIZE_ICON_MD, fg), text::LABEL.text(label)]
             .spacing(dim::SPACING_6)
+            .height(Length::Fill)
             .align_y(Alignment::Center),
     )
     .height(px(dim::SIZE_CONTROL_MD))

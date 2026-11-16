@@ -2,7 +2,7 @@
 use crate::bg::Conn;
 use crate::tokens::{color as c, dim, text as ts};
 use crate::{file_stem, App, Msg};
-use iced::widget::{column, container, image, mouse_area, pick_list, row, scrollable, space, stack, text, text_input};
+use iced::widget::{column, container, image, mouse_area, pick_list, row, scrollable, space, stack, text, text_input, tooltip};
 use ui_kit::widget::{self as w, BadgeState, BlendMode, Confidence, KeyState, LevelState, Orientation, Variant};
 use iced::{border, Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Theme, Vector};
 
@@ -208,7 +208,7 @@ fn topbar(app: &App) -> El<'_> {
         space().width(Length::Fill),
         fake,
         t(format!("● {conn_label}"), ts::CAPTION, conn_col),
-        key_button("F2", "設定", Some(Msg::ToggleSettings), app.settings_open, false, 28.0),
+        key_button("F2", "設定", Some(Msg::ToggleSettings), app.settings_open, false, dim::SIZE_CONTROL_MD),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
@@ -292,8 +292,9 @@ fn keyhints(app: &App) -> El<'_> {
         r = r.push(hint("Enter", "確定", true)).push(hint("Esc", "却下", true));
     }
     r = r
-        .push(hint("Space", "ホバー中のクリップを起動", false))
-        .push(hint("S", "ホバー中のレイヤーを停止", fl("S")))
+        .push(hint("Space", "クリップを起動", false))
+        .push(hint("X", "クリップを外す", false))
+        .push(hint("S", "レイヤーを停止", fl("S")))
         .push(hint("R", "再ロック", fl("R")))
         .push(hint("[ ]", "ナッジ −/+(Shift で 1ms)", fl("[") || fl("]")))
         .push(hint("\\", "ナッジを 0 に", false))
@@ -311,7 +312,7 @@ fn keyhints(app: &App) -> El<'_> {
         (Some(l), None) => app.set_layer(l).map(|x| x.name.clone()).unwrap_or_default(),
         _ => "—".into(),
     };
-    r = r.push(space().width(Length::Fill)).push(t("キーの対象:", ts::CAPTION, c::TEXT_TERTIARY)).push(t(target, ts::CAPTION, c::FOCUS_HOVER_TARGET).font(BOLD));
+    r = r.push(space().width(Length::Fill)).push(t("キーの対象(ホバー中):", ts::CAPTION, c::TEXT_TERTIARY)).push(t(target, ts::CAPTION, c::FOCUS_HOVER_TARGET).font(BOLD));
     container(r).padding([0, 12]).height(dim::SIZE_KEYHINT_BAR).align_y(Alignment::Center).width(Length::Fill).style(boxed(c::BACKGROUND_PANEL, c::BORDER_SUBTLE, 0.0)).into()
 }
 
@@ -319,9 +320,9 @@ fn close_bar<'a>() -> El<'a> {
     let r = row![
         t("画面を閉じます。映像(エンジン)はどうしますか?", ts::BODY, c::TEXT_PRIMARY).font(BOLD),
         space().width(Length::Fill),
-        key_button("Enter", "映像を続けたまま閉じる", Some(Msg::CloseKeepEngine), true, false, 28.0),
-        small_button("映像も止めて閉じる", Msg::CloseStopEngine),
-        key_button("Esc", "やめる", Some(Msg::CloseCancel), false, false, 28.0),
+        key_button("Enter", "映像を続けたまま閉じる", Some(Msg::CloseKeepEngine), true, false, dim::SIZE_CONTROL_MD),
+        w::button("映像も止めて閉じる", Variant::Secondary).on_press(Msg::CloseStopEngine),
+        key_button("Esc", "やめる", Some(Msg::CloseCancel), false, false, dim::SIZE_CONTROL_MD),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
@@ -604,7 +605,7 @@ fn settings(app: &App) -> El<'_> {
     };
 
     let col = column![
-        row![t("設定", ts::HEADING, c::TEXT_PRIMARY).font(BOLD), space().width(Length::Fill), key_button("F2", "閉じる", Some(Msg::ToggleSettings), false, false, 24.0)].align_y(Alignment::Center),
+        row![t("設定", ts::HEADING, c::TEXT_PRIMARY).font(BOLD), space().width(Length::Fill), key_button("F2", "閉じる", Some(Msg::ToggleSettings), false, false, dim::SIZE_CONTROL_SM)].align_y(Alignment::Center),
         field("出力先のディスプレイ", pick_list(displays, sel_disp, |s: String| Msg::SetDisplay(s.split(':').next().and_then(|x| x.trim().parse().ok()).unwrap_or(0))).text_size(ts::LABEL).width(Length::Fill).into()),
         segmented(&[("全画面", Msg::SetFullscreen(true), app.cfg.fullscreen), ("窓", Msg::SetFullscreen(false), !app.cfg.fullscreen)], true),
         field("音声入力", column![pick_list(devs, sel_dev, Msg::SetDevice).text_size(ts::LABEL).width(Length::Fill), dev_note, small_button("一覧を取り直す", Msg::RefreshDevices)].spacing(4).into()),
@@ -644,7 +645,7 @@ fn onboarding(app: &App) -> El<'_> {
         t("MV のフォルダを選ぶと、照合データを作って自動で動き始めます。", ts::BODY, c::TEXT_SECONDARY),
         step("1", "MV のフォルダを選ぶ", "ライブラリの曲の MV が入ったフォルダ。照合データを作ります(1 本あたり数秒)", small_button("フォルダを選ぶ…", Msg::PickMvDir)),
         step("2", "汎用素材のフォルダを選ぶ(任意)", "MV がない曲の間に流す動画。選ばなければ MV のフォルダを使います", small_button("フォルダを選ぶ…", Msg::PickGenericDir)),
-        step("3", "出力先と音声入力を選ぶ", "F2 の設定パネルで。あとから変えられます", key_button("F2", "設定を開く", Some(Msg::ToggleSettings), false, false, 28.0)),
+        step("3", "出力先と音声入力を選ぶ", "F2 の設定パネルで。あとから変えられます", key_button("F2", "設定を開く", Some(Msg::ToggleSettings), false, false, dim::SIZE_CONTROL_MD)),
     ]
     .spacing(20)
     .max_width(640);
@@ -668,7 +669,7 @@ fn layers(app: &App) -> El<'_> {
     for (i, l) in app.set.layers.iter().enumerate().rev() {
         rows = rows.push(layer_row(app, l, i, n));
     }
-    let hint = t("動画ファイルを行にドロップするとクリップになります。クリップは押した瞬間に起動します", ts::CAPTION, c::TEXT_TERTIARY);
+    let hint = t("動画・画像のファイルを行にドロップするとクリップになります。クリップは押した瞬間に起動します。右クリックでループの切り替え・外す(ホバー中は X で外す)", ts::CAPTION, c::TEXT_TERTIARY);
     panel(column![header, scrollable(rows).height(Length::Fill), hint].spacing(12)).padding(12).width(Length::Fill).height(Length::Fill).into()
 }
 
@@ -801,6 +802,22 @@ fn auto_summary(app: &App) -> El<'_> {
     container(row![thumb, col.width(Length::Fill)].spacing(16).align_y(Alignment::Center)).padding(10).width(Length::Fill).height(dim::SIZE_LAYER_ROW).style(style).into()
 }
 
+/// クリップの右クリックのメニュー(タイルの上に重ねる)
+fn clip_menu<'a>(layer: &str, i: usize, looped: bool, is_img: bool) -> El<'a> {
+    let item = |label: String, msg: Msg, variant: Variant| -> El<'a> { w::button(label, variant).width(Length::Fill).height(dim::SIZE_CONTROL_SM).padding([0, 8]).on_press(msg).into() };
+    let mut col = column![].spacing(2);
+    if !is_img {
+        col = col.push(item(if looped { "⟲ ループをやめる".into() } else { "⟲ ループする".into() }, Msg::ToggleClipLoop(layer.to_string(), i), Variant::Ghost));
+    }
+    col = col.push(item("✕ 外す(X)".into(), Msg::RemoveClip(layer.to_string(), i), Variant::Ghost));
+    container(container(col).padding(4).width(Length::Fill).style(boxed(c::BACKGROUND_OVERLAY, c::BORDER_EMPHASIZED, dim::RADIUS_ELEMENT)))
+        .padding(4)
+        .width(Length::Fill)
+        .height(dim::SIZE_CLIP_HEIGHT)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 fn clip_grid<'a>(app: &'a App, l: &'a crate::config::SetLayer, connected: bool, label: Color, dimmed: bool) -> El<'a> {
     let live_file = app.layer_state(&l.id).and_then(|x| x.file.clone()).map(|f| crate::norm(&f));
     let live_pos = app.layer_state(&l.id).and_then(|x| Some((x.pos?, x.duration?)));
@@ -810,24 +827,40 @@ fn clip_grid<'a>(app: &'a App, l: &'a crate::config::SetLayer, connected: bool, 
         let hovered = app.hover_clip.as_ref() == Some(&(l.id.clone(), i));
         let flash = app.flash.as_ref().is_some_and(|(fl, fi, t)| *fl == l.id && *fi == i && t.elapsed().as_millis() < 150);
         let missing = !app.args.fake && !std::path::Path::new(&clip.file).is_file();
+        let is_img = crate::config::is_image(&clip.file);
+        let menu_open = app.clip_menu.as_ref() == Some(&(l.id.clone(), i));
         let thumb: El = match app.thumbs.get(&clip.file) {
             Some(h) => image(h.clone()).width(dim::SIZE_CLIP_WIDTH).height(dim::SIZE_CLIP_HEIGHT).opacity(if dimmed { 0.4_f32 } else { 1.0 }).into(),
             None => container(t(if missing { "✕ ファイルがない" } else { "" }, ts::CAPTION, c::DANGER_DEFAULT)).center(Length::Fixed(dim::SIZE_CLIP_WIDTH)).height(dim::SIZE_CLIP_HEIGHT).style(boxed(c::BACKGROUND_RAISED, Color::TRANSPARENT, 4.0)).into(),
         };
-        let mut over = column![row![
+        let mut top = row![
             if playing { container(t("▶ 再生中", ts::OVERLINE, c::TEXT_ON_ACCENT).font(BOLD)).padding([1, 4]).style(boxed(c::ACCENT_DEFAULT, Color::TRANSPARENT, 3.0)) } else { container(space()) },
             space().width(Length::Fill),
-            container(mono(format!("{}{:.1}×", if clip.looped { "⟲ " } else { "→ " }, clip.speed), ts::OVERLINE, c::TEXT_PRIMARY)).padding([1, 4]).style(boxed(Color::BLACK.scale_alpha(0.6), Color::TRANSPARENT, 3.0)),
-        ]]
-        .padding(4)
-        .height(dim::SIZE_CLIP_HEIGHT);
+        ]
+        .spacing(4)
+        .align_y(Alignment::Start);
+        // ループと速度の印は動画だけ(静止画にはない)
+        if !is_img {
+            top = top.push(container(mono(format!("{}{:.1}×", if clip.looped { "⟲ " } else { "→ " }, clip.speed), ts::OVERLINE, c::TEXT_PRIMARY)).padding([1, 4]).style(boxed(Color::BLACK.scale_alpha(0.6), Color::TRANSPARENT, 3.0)));
+        }
+        // ホバー中だけ出る「外す」ボタン
+        if hovered && !menu_open {
+            let x = w::button("✕", Variant::Danger).height(dim::SIZE_CONTROL_SM).padding([0, 7]).on_press(Msg::RemoveClip(l.id.clone(), i));
+            let tip = container(t("スロットから外す(X)", ts::CAPTION, c::TEXT_PRIMARY)).padding([2, 6]).style(boxed(c::BACKGROUND_OVERLAY, c::BORDER_DEFAULT, dim::RADIUS_INNER));
+            top = top.push(tooltip(x, tip, tooltip::Position::Bottom));
+        }
+        let mut over = column![top].padding(4).height(dim::SIZE_CLIP_HEIGHT);
         if playing {
             if let Some((p, d)) = live_pos {
                 over = over.push(space().height(Length::Fill)).push(bar((p / d.max(0.1)) as f32, c::CUE_DEFAULT, 3.0));
             }
         }
+        let mut layers_of_tile = stack![thumb, over];
+        if menu_open {
+            layers_of_tile = layers_of_tile.push(clip_menu(&l.id, i, clip.looped, is_img));
+        }
         let tile = column![
-            stack![thumb, over],
+            layers_of_tile,
             row![
                 container(space()).width(3).height(12).style(boxed(label, Color::TRANSPARENT, 1.0)),
                 t(file_stem(&clip.file), ts::CAPTION, c::TEXT_PRIMARY).width(Length::Fill),
@@ -855,7 +888,7 @@ fn clip_grid<'a>(app: &'a App, l: &'a crate::config::SetLayer, connected: bool, 
         let mut ma = mouse_area(boxed_tile)
             .on_enter(Msg::HoverClip(Some((l.id.clone(), i))))
             .on_exit(Msg::UnhoverClip(l.id.clone(), i))
-            .on_right_press(Msg::ToggleClipLoop(lid.clone(), i))
+            .on_right_press(Msg::ClipMenu(if menu_open { None } else { Some((lid.clone(), i)) }))
             .on_middle_press(Msg::RemoveClip(lid.clone(), i))
             .interaction(iced::mouse::Interaction::Pointer);
         if connected {

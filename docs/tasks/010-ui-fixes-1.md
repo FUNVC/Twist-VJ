@@ -38,3 +38,37 @@ app.exe --fake-engine --screenshot <png>  … キーつきボタンがそろっ�
 
 ## 報告
 終わったらこの節に追記する(短くてよい)。直したこと、キーの割り当て、確かめたこと・確かめていないこと。
+
+### 3 キーつきボタンの崩れ(2026-11-16)
+- 原因:`crates/ui-kit` 側。iced 0.14 の `Button` は中身を上詰め(左上にパディングだけ足して置く)で、縦の中央にそろえない。
+  Key Button の中身の行(キーキャップ 20+文字)が高さ Shrink のままだったので、ボタン(32、アプリでは 28)の上端に寄り、キーキャップが上にはみ出して見えた。
+  アイコンつきボタン・Segmented の文字も同じ作り。ギャラリーでも同じ崩れが出ていた(`G:\vj-work\ui\010-gallery-before.png`)
+- 直し:`key_button`・`button`・`icon_button`・`segmented`/`segmented_options` の中身を `height(Fill)`+`align_y(Center)` にした(公開している名前は変えていない)
+- アプリ:キーつきボタンの高さを直書き 28 から `size/control-md`(32)に、設定パネルの「F2 閉じる」は `size/control-sm`。
+  確認の帯の「映像も止めて閉じる」を Key Button と同じ高さ(`w::button`、control-md)にした
+- 確かめる用の引数:`app.exe --scale <倍率>`・`--show-close-bar`、`gallery --scale <倍率>`
+- 確かめた:`app.exe --fake-engine --screenshot`(100%・150%)、ギャラリー(100%・150%)。確認の帯は 125% も撮った。PNG は `G:\vj-work\ui\010-close-{1,1.25,1.5}.png`・`010-main-*.png`・`010-gallery-*.png`
+
+### 1 クリップを外す(2026-11-16)
+- ホバー中のクリップの右上に「✕」ボタン(Danger、control-sm。ツールチップ「スロットから外す(X)」)
+- キー:**X** = ホバー中のクリップを外す(Delete は「MVを下げる」のまま)。キーヒントに「X クリップを外す」を足した。
+  キーヒントの帯が 1600 幅で収まらなくなったので、「Space/S」の言葉を短くし、右端を「キーの対象(ホバー中):」にした
+- 右クリック=メニュー(タイルの上に重ねる):「⟲ ループする / ループをやめる」(動画だけ)、「✕ 外す(X)」。Esc・タイルから出る・もう一度右クリックで閉じる。
+  これまでの右クリック=ループ切り替えはメニューの中に移した。中クリックで外すのは残した
+- 再生中のクリップを外したら `stop_layer` を送ってレイヤーを空にする(`playing` の番号もずらす)
+- 確かめる用の引数:`--hover-clip <ID:番号>`・`--clip-menu <ID:番号>`(`G:\vj-work\ui\010-hover.png`・`010-menu.png`)
+- 確かめていない:実際のマウス操作・X キーでの削除、再生中のクリップを外したときにエンジンのレイヤーが空になること(コードを読んだだけ)
+
+### 2 レイヤーに画像(2026-11-16)
+- エンジン(`spikes/sync-playback`):拡張子 png/jpg/jpeg/webp/bmp のクリップは静止画。`Decoder::spawn_still`(ffmpeg `-f image2 -pattern_type none`、`-frames:v 1`、余白は透明の pad)で 1 回だけデコードし、
+  1 枚出したらデコーダーを捨てる。あとはレイヤーのテクスチャを出し続けるだけ(隠れても止め直さない、再デコードしない)。`duration`・`pos` は null
+- 透過:レイヤーのシェーダーで画素の α を不透明度に掛けるようにした(`comp.rs`。動画は α=1 なので見た目は変わらない)
+- 汎用素材のフォルダの順送り・MV のフォルダの探索は動画だけのまま(触っていない)。フォルダをドロップしたときも動画だけ
+- UI:ファイルのダイアログ(「動画と画像」の絞り込み。セットの読み込みは「セット *.json」に直した)とドロップで画像を受け付ける。サムネイルは ffmpeg で頭の 1 枚。画像ではループ・速度の印とメニューのループ項目を出さない
+- 確かめた:本物のエンジン(窓・`--stop-engine-on-exit`・自動終了、ポートは空きを選ぶ、`APP_DATA_DIR=G:\vj-work\ui\testdata010`、照合は `--simulate`)で、
+  透過つき PNG(`G:\vj-work\ui\010-circle-alpha.png`)を起動 → 出力プレビューで MV の上に円だけが重なった(`G:\vj-work\ui\010-real-image.png`)。player.log「クリップ 010-circle-alpha.png(静止画): 起動から表示まで 60 ms」
+- 確かめていない:jpg・webp・bmp の実ファイル、ダイアログとドロップでの追加(手で操作していない)、静止画を出している間の CPU 使用率の計測(作りの上では ffmpeg は 1 枚で終わり、毎フレームのアップロードもない)
+
+### ビルドと確認(完了条件)
+- `cargo build --release -j 4 -p app`(gallery も)、`spikes/sync-playback` の `cargo build --release -j 4`、`cargo test --release -j 4 -p ui-kit` が通った
+- 配布物の作り直し(`packaging/build_dist.sh`)はしていない。インストール済みの版には今回の直しは入っていない

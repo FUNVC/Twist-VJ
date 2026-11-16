@@ -74,8 +74,26 @@ impl Decoder {
         let mut cmd = Command::new(ffmpeg_exe());
         cmd.args(["-nostdin", "-hide_banner", "-v", "info", "-ss", &ss, "-copyts", "-i"])
             .arg(path)
-            .args(["-an", "-sn", "-dn", "-vf", &vf, "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
-            .stdin(Stdio::null())
+            .args(["-an", "-sn", "-dn", "-vf", &vf, "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+        Self::run(cmd, start_pos, w, h, cap, gen)
+    }
+
+    /// 静止画を 1 枚だけ w×h の RGBA で出す(縦横比を保ち、余白は透明。透過つきの画像は透過を保つ)。
+    /// 1 枚出したら ffmpeg は終わる
+    pub fn spawn_still(path: &Path, w: u32, h: u32, gen: u64) -> Result<Decoder, String> {
+        let vf = format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bicubic,format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0,showinfo"
+        );
+        let mut cmd = Command::new(ffmpeg_exe());
+        // ファイル名の % を連番の指定として読まないよう、image2 の pattern_type none で開く
+        cmd.args(["-nostdin", "-hide_banner", "-v", "info", "-f", "image2", "-pattern_type", "none", "-i"])
+            .arg(path)
+            .args(["-frames:v", "1", "-vf", &vf, "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+        Self::run(cmd, 0.0, w, h, 1, gen)
+    }
+
+    fn run(mut cmd: Command, start_pos: f64, w: u32, h: u32, cap: usize, gen: u64) -> Result<Decoder, String> {
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]

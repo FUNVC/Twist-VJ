@@ -26,7 +26,7 @@ pub fn segmented<'a, Message: Clone + 'a>(
     let enabled = on_select.is_some();
     let option = |label: iced::widget::Text<'a>, side: Side| {
         let selected = value == side;
-        let mut btn = iced_button(label.align_y(Alignment::Center))
+        let mut btn = iced_button(label.height(iced::Length::Fill).align_y(Alignment::Center))
             .height(iced::Length::Fill)
             .padding([0.0, dim::SPACING_8])
             .style(move |_theme, status| {
@@ -80,7 +80,7 @@ pub fn segmented_options<'a, Message: Clone + 'a>(
     let mut r = Row::new().spacing(dim::SPACING_2).height(iced::Length::Fill);
     for (i, label) in labels.into_iter().enumerate() {
         let sel = selected == Some(i);
-        let mut btn = iced_button(text::LABEL.text(label).align_y(Alignment::Center))
+        let mut btn = iced_button(text::LABEL.text(label).height(iced::Length::Fill).align_y(Alignment::Center))
             .height(iced::Length::Fill)
             .padding([0.0, dim::SPACING_8])
             .style(move |_theme, status| {

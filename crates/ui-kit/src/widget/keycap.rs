@@ -1,7 +1,7 @@
 //! Keycap / Key Hint / Key Button。Figma 2016:21 / 2016:37 / 2022:377
 
 use iced::widget::{button as iced_button, container, row, text::IntoFragment, Button};
-use iced::{Alignment, Background, Color, Element, Shadow, Theme};
+use iced::{Alignment, Background, Color, Element, Length, Shadow, Theme};
 
 use super::{outline, px};
 use crate::{color, comp, dim, effect, text};
@@ -69,8 +69,10 @@ pub fn key_button<'a, Message: 'a>(
         _ => color::TEXT_PRIMARY,
     };
     iced_button(
+        // iced のボタンは中身を上詰めで置く。行をボタンの高さいっぱいにして、キーキャップと文字を縦の中央にそろえる
         row![keycap(key, state), text::LABEL.colored(label, fg)]
             .spacing(dim::SPACING_8)
+            .height(Length::Fill)
             .align_y(Alignment::Center),
     )
     .height(px(dim::SIZE_CONTROL_MD))

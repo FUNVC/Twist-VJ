@@ -2,6 +2,7 @@
 //!
 //! `cargo run -p gallery`                          … 窓を開いて操作する
 //! `cargo run -p gallery -- --screenshot out.png`  … 画面を PNG に保存して終了する
+//! `--scale 1.5`                                   … 表示倍率を掛ける(Windows の拡大率 150% の確認)
 
 mod view;
 
@@ -10,7 +11,7 @@ use std::path::PathBuf;
 use iced::{window, Size, Subscription, Task};
 
 fn main() -> iced::Result {
-    let screenshot = parse_args();
+    let (screenshot, scale) = parse_args();
     let app = iced::application(
         move || Gallery::new(screenshot.clone()),
         Gallery::update,
@@ -20,18 +21,22 @@ fn main() -> iced::Result {
     .window_size(Size::new(view::WIDTH, view::HEIGHT))
     .subscription(Gallery::subscription)
     .theme(|_: &Gallery| ui_kit::theme())
-    .style(|_, theme| ui_kit::theme::base_style(theme));
+    .style(|_, theme| ui_kit::theme::base_style(theme))
+    .scale_factor(move |_: &Gallery| scale);
     ui_kit::setup(app).run()
 }
 
-fn parse_args() -> Option<PathBuf> {
+fn parse_args() -> (Option<PathBuf>, f32) {
     let mut args = std::env::args().skip(1);
+    let (mut shot, mut scale) = (None, 1.0);
     while let Some(a) = args.next() {
-        if a == "--screenshot" {
-            return Some(PathBuf::from(args.next().expect("--screenshot <出力.png>")));
+        match a.as_str() {
+            "--screenshot" => shot = Some(PathBuf::from(args.next().expect("--screenshot <出力.png>"))),
+            "--scale" => scale = args.next().and_then(|s| s.parse().ok()).expect("--scale <倍率>"),
+            _ => {}
         }
     }
-    None
+    (shot, scale)
 }
 
 pub struct Gallery {

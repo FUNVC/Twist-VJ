@@ -51,13 +51,16 @@ struct VO { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
   return o;
 }
 @fragment fn fs(i: VO) -> @location(0) vec4<f32> {
-  let c = textureSampleLevel(tex, samp, i.uv, 0.0).rgb;
+  // 画素の透明度(透過つきの静止画。動画は常に 1)を不透明度に掛ける
+  let t = textureSampleLevel(tex, samp, i.uv, 0.0);
+  let c = t.rgb;
+  let a = u.a * t.a;
   if (u.mode > 2.5) {
     // multiply: dst * mix(1, c, a)
-    return vec4<f32>(mix(vec3<f32>(1.0), c, u.a), 1.0);
+    return vec4<f32>(mix(vec3<f32>(1.0), c, a), 1.0);
   }
   // normal / add / screen: 不透明度を掛けた色(normal は a も出す)
-  return vec4<f32>(c * u.a, u.a);
+  return vec4<f32>(c * a, a);
 }
 "#;
 

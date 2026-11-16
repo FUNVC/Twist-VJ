@@ -172,9 +172,14 @@ pub fn pick(purpose: &str, folder: bool, start: &str) {
                  if($d.ShowDialog($t) -eq 'OK'){{[Console]::OutputEncoding=[Text.Encoding]::UTF8; $d.SelectedPath}}"
             )
         } else {
+            let filter = if purpose.starts_with("clips:") {
+                "動画と画像|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.png;*.jpg;*.jpeg;*.webp;*.bmp|動画|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v|画像|*.png;*.jpg;*.jpeg;*.webp;*.bmp|すべて|*.*"
+            } else {
+                "セット|*.json|すべて|*.*"
+            };
             format!(
                 "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect=$true; \
-                 $d.Filter='動画|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v|すべて|*.*'; \
+                 $d.Filter='{filter}'; \
                  if('{start}' -and (Test-Path '{start}')){{$d.InitialDirectory='{start}'}}; \
                  $t=New-Object System.Windows.Forms.Form -Property @{{TopMost=$true}}; \
                  if($d.ShowDialog($t) -eq 'OK'){{[Console]::OutputEncoding=[Text.Encoding]::UTF8; $d.FileNames}}"
@@ -214,7 +219,9 @@ pub fn thumbnail(ffmpeg: PathBuf, file: String) {
             let o = hidden(&mut c).output().ok()?;
             (o.stdout.len() == (THUMB_W * THUMB_H * 4) as usize).then_some(o.stdout)
         };
-        if let Some(rgba) = try_at("3").or_else(|| try_at("0")) {
+        // 静止画は頭の 1 枚だけ(3 秒の位置はない)
+        let rgba = if crate::config::is_image(&file) { try_at("0") } else { try_at("3").or_else(|| try_at("0")) };
+        if let Some(rgba) = rgba {
             bg::send(Bg::Thumb { file, w: THUMB_W, h: THUMB_H, rgba });
         }
     });

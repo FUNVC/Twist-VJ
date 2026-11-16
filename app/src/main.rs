@@ -40,6 +40,13 @@ pub struct Args {
     /// エンジンを窓で出す(保存しない)
     pub window: bool,
     pub shot_after: Option<f64>,
+    /// 確かめる用:表示倍率を掛ける(Windows の拡大率 125%・150% の確認)
+    pub scale: f32,
+    /// 確かめる用:閉じるときの確認の帯を出した状態で始める
+    pub show_close_bar: bool,
+    /// 確かめる用:ホバー中のクリップ・メニューを開いたクリップ(レイヤーID:番号)
+    pub hover_clip: Option<(String, usize)>,
+    pub clip_menu: Option<(String, usize)>,
 }
 
 const USAGE: &str = "使い方: app.exe [オプション]
@@ -57,6 +64,9 @@ const USAGE: &str = "使い方: app.exe [オプション]
   --fake-state <状態>     偽のエンジンの状態(locked など)
   --screenshot <png>      画面を写して終わる(--shot-after 秒 で待つ時間)
   --exit-after <秒>       この秒数で終わる
+  --scale <倍率>          表示倍率を掛ける(1.25・1.5 など)
+  --show-close-bar        閉じるときの確認の帯を出した状態で始める
+  --hover-clip <ID:番号>  そのクリップにホバーしている状態で始める(--clip-menu <ID:番号> で右クリックのメニュー)
   --stop-engine-on-exit   終わるときにエンジンも止める
   --help                  これを出して終わる
 環境変数:
@@ -100,7 +110,7 @@ fn attach_console() {
 fn attach_console() {}
 
 fn parse_args() -> Args {
-    let mut a = Args { size: (1600.0, 900.0), fake_state: "locked".into(), ..Default::default() };
+    let mut a = Args { size: (1600.0, 900.0), fake_state: "locked".into(), scale: 1.0, ..Default::default() };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let env_path = |k: &str| std::env::var_os(k).map(PathBuf::from);
@@ -131,6 +141,10 @@ fn parse_args() -> Args {
             "--stop-engine-on-exit" => a.stop_engine_on_exit = true,
             "--window" => a.window = true,
             "--shot-after" => a.shot_after = next(&mut i).and_then(|s| s.parse().ok()),
+            "--scale" => a.scale = next(&mut i).and_then(|s| s.parse().ok()).filter(|x: &f32| *x > 0.0).unwrap_or(1.0),
+            "--show-close-bar" => a.show_close_bar = true,
+            "--hover-clip" => a.hover_clip = next(&mut i).as_deref().and_then(parse_clip_ref),
+            "--clip-menu" => a.clip_menu = next(&mut i).as_deref().and_then(parse_clip_ref),
             "--size" => {
                 if let Some(s) = next(&mut i) {
                     if let Some((w, h)) = s.split_once('x') {
@@ -143,6 +157,12 @@ fn parse_args() -> Args {
         i += 1;
     }
     a
+}
+
+/// 「レイヤーID:番号」
+fn parse_clip_ref(s: &str) -> Option<(String, usize)> {
+    let (l, i) = s.rsplit_once(':')?;
+    Some((l.to_string(), i.parse().ok()?))
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +277,8 @@ pub enum Msg {
     PickClips(String),
     RemoveClip(String, usize),
     ToggleClipLoop(String, usize),
+    /// クリップの右クリックのメニューを開く・閉じる
+    ClipMenu(Option<(String, usize)>),
     // セット
     SetName(String),
     SaveSet,
@@ -304,6 +326,8 @@ pub struct App {
     /// 並べ替えのためにドラッグしているレイヤー
     pub dragging: Option<String>,
     pub hover_clip: Option<(String, usize)>,
+    /// 右クリックのメニューを開いているクリップ
+    pub clip_menu: Option<(String, usize)>,
     pub flash: Option<(String, usize, Instant)>,
     pub key_flash: Option<(&'static str, Instant)>,
     pub opacity_local: HashMap<String, (f32, Instant)>,
@@ -337,6 +361,9 @@ impl App {
             cfg.mv_dir.clear();
         }
         let now = Instant::now();
+        let args_show_close = args.show_close_bar;
+        let args_hover = args.hover_clip.clone();
+        let args_menu = args.clip_menu.clone();
         let mut app = App {
             settings_open: args.settings_open,
             args,
@@ -363,16 +390,17 @@ impl App {
             generic_count: 0,
             lib: Library::default(),
             swap_pending: false,
-            hover_layer: None,
             dragging: None,
-            hover_clip: None,
+            hover_clip: args_hover.clone(),
+            hover_layer: args_hover.map(|(l, _)| l),
+            clip_menu: args_menu,
             flash: None,
             key_flash: None,
             opacity_local: HashMap::new(),
             thumbs: HashMap::new(),
             thumb_req: HashSet::new(),
             preview: None,
-            closing: false,
+            closing: args_show_close,
             started: now,
             shot_requested: false,
             modifiers: keyboard::Modifiers::default(),
@@ -732,8 +760,9 @@ impl App {
     fn add_clips(&mut self, layer: &str, paths: Vec<PathBuf>) {
         let vids: Vec<PathBuf> = paths
             .into_iter()
+            // フォルダは動画だけ拾う。ファイルは動画と静止画を受け付ける
             .flat_map(|p| if p.is_dir() { config::list_videos(&p.to_string_lossy()) } else { vec![p] })
-            .filter(|p| config::is_video(p))
+            .filter(|p| config::is_video(p) || config::is_image(p))
             .collect();
         if vids.is_empty() {
             return;
@@ -880,10 +909,15 @@ impl App {
                 }
             }
             Msg::UnhoverClip(l, i) => {
-                if self.hover_clip.as_ref() == Some(&(l, i)) {
+                let k = (l, i);
+                if self.hover_clip.as_ref() == Some(&k) {
                     self.hover_clip = None;
                 }
+                if self.clip_menu.as_ref() == Some(&k) {
+                    self.clip_menu = None;
+                }
             }
+            Msg::ClipMenu(m) => self.clip_menu = m,
             Msg::Trigger(l, i) => self.trigger(&l, i),
             Msg::StopLayer(l) => {
                 self.key_flash = Some(("S", Instant::now()));
@@ -962,18 +996,35 @@ impl App {
                 tools::pick(&format!("clips:{l}"), false, &start);
             }
             Msg::RemoveClip(l, i) => {
+                // 再生中のクリップを外したら、そのレイヤーは空にする
+                let live = self.layer_state(&l).and_then(|x| x.file.as_deref()).map(norm);
+                let mut stop = false;
                 if let Some(s) = self.set_layer_mut(&l) {
                     if i < s.clips.len() {
-                        s.clips.remove(i);
+                        let c = s.clips.remove(i);
+                        stop = s.playing == Some(i) || live.as_deref() == Some(norm(&c.file).as_str());
+                        s.playing = match s.playing {
+                            Some(p) if p == i => None,
+                            Some(p) if p > i => Some(p - 1),
+                            p => p,
+                        };
+                        if stop {
+                            s.playing = None;
+                        }
                     }
                 }
+                if stop {
+                    engine::send(cmd::stop_layer(&l));
+                }
                 self.hover_clip = None;
+                self.clip_menu = None;
                 self.mark_dirty();
             }
             Msg::ToggleClipLoop(l, i) => {
                 if let Some(c) = self.set_layer_mut(&l).and_then(|s| s.clips.get_mut(i)) {
                     c.looped = !c.looped;
                 }
+                self.clip_menu = None;
                 self.mark_dirty();
             }
             Msg::SetName(n) => {
@@ -1212,6 +1263,7 @@ impl App {
             Key::Named(Named::Enter) if self.closing => Some(Msg::CloseKeepEngine),
             Key::Named(Named::Enter) if pending => Some(Msg::Confirm),
             Key::Named(Named::Escape) if pending => Some(Msg::Reject),
+            Key::Named(Named::Escape) if self.clip_menu.is_some() => Some(Msg::ClipMenu(None)),
             Key::Named(Named::Escape) if self.settings_open => Some(Msg::ToggleSettings),
             Key::Named(Named::Delete) if !repeat => Some(Msg::Release),
             Key::Named(Named::ArrowUp) => Some(Msg::LatencyDelta(if fine { 1 } else { 5 })),
@@ -1234,6 +1286,8 @@ impl App {
                 }
                 "l" if !repeat => Some(Msg::ToggleLibrary),
                 "s" if !repeat => self.hover_layer.clone().filter(|l| l != "auto").map(Msg::StopLayer),
+                // ホバー中のクリップをスロットから外す(Delete は「MVを下げる」)
+                "x" if !repeat && !modifiers.control() => self.hover_clip.clone().map(|(l, i)| Msg::RemoveClip(l, i)),
                 _ => None,
             },
             _ => None,
@@ -1277,7 +1331,7 @@ fn demo_set(set: &mut SetFile) {
                 id: "logo".into(),
                 name: "ロゴ".into(),
                 color: 2,
-                clips: ["logo_white", "logo_outline", "logo_glitch"].iter().map(|n| mk(n)).collect(),
+                clips: ["logo_white", "logo_outline", "logo_glitch"].iter().map(|n| mk(n)).chain([Clip { file: "C:\\v\\logo_still.png".into(), looped: true, speed: 1.0 }]).collect(),
                 ..Default::default()
             },
         ],
@@ -1313,6 +1367,7 @@ fn main() -> iced::Result {
     }
     bg::init();
     let size = args.size;
+    let scale = args.scale;
     let a2 = args.clone();
     let app = iced::application(move || App::boot(a2.clone()), App::update, view::view)
         .title(|a: &App| {
@@ -1324,6 +1379,7 @@ fn main() -> iced::Result {
         .style(|_, th| ui_kit::theme::base_style(th))
         .window_size(iced::Size::new(size.0, size.1))
         .exit_on_close_request(false)
+        .scale_factor(move |_: &App| scale)
         .antialiasing(true);
     ui_kit::setup(app).run()
 }

@@ -111,9 +111,18 @@ fn spawn_reader(src: Box<dyn std::io::Read + Send>) -> Receiver<Msg> {
 
 // ------------------------------------------------------------------ クリップ(手動レイヤーの中身)
 
-/// 1 本の動画を、速度とループの指定で流す。フレームの時刻 pts を、時刻 t0 + pts / speed に出す
+/// 静止画として扱う拡張子(クリップのみ。汎用素材のフォルダと MV の探索では拾わない)
+const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "webp", "bmp"];
+
+fn is_image(p: &std::path::Path) -> bool {
+    p.extension().and_then(|x| x.to_str()).is_some_and(|x| IMAGE_EXT.contains(&x.to_ascii_lowercase().as_str()))
+}
+
+/// 1 本の動画を、速度とループの指定で流す。フレームの時刻 pts を、時刻 t0 + pts / speed に出す。
+/// 静止画は 1 回だけデコードし、その絵を出し続ける(ループ・速度は使わない。尺は None)
 struct Clip {
     file: PathBuf,
+    still: bool,
     looping: bool,
     speed: f64,
     dec: Option<Decoder>,
@@ -139,6 +148,7 @@ struct Clip {
 impl Clip {
     fn new(file: PathBuf, looping: bool, speed: f64, w: u32, h: u32, gen: u64) -> Clip {
         Clip {
+            still: is_image(&file),
             file,
             looping,
             speed: if speed.is_finite() { speed.clamp(0.05, 8.0) } else { 1.0 },
@@ -167,11 +177,18 @@ impl Clip {
         if !self.file.is_file() {
             return Err(format!("ファイルがない: {}", self.file.display()));
         }
+        if self.still {
+            return Decoder::spawn_still(&self.file, self.w, self.h, self.gen);
+        }
         Decoder::spawn(&self.file, pos, self.w, self.h, 8, self.gen)
     }
 
     /// デコードを止める(隠れている間)。最後の絵はレイヤーに残る
     fn pause(&mut self) {
+        if self.still {
+            // 静止画は 1 枚出したらデコーダーを持たない。出す前ならそのまま待つ
+            return;
+        }
         if self.dec.is_some() || self.next.is_some() {
             self.resume_at = self.cur_pts.unwrap_or(0.0);
             self.dec = None;
@@ -184,6 +201,9 @@ impl Clip {
     fn tick(&mut self, now: f64, f: &mut dyn FnMut(&[u8])) {
         if self.failed || self.ended {
             return;
+        }
+        if self.still {
+            return self.tick_still(f);
         }
         if self.dec.is_none() {
             match self.spawn(self.resume_at) {
@@ -265,7 +285,39 @@ impl Clip {
         }
     }
 
+    /// 静止画:1 枚目が来たら出してデコーダーを捨てる。あとは何もしない(絵はレイヤーのテクスチャに残る)
+    fn tick_still(&mut self, f: &mut dyn FnMut(&[u8])) {
+        if self.got_first {
+            return;
+        }
+        if self.dec.is_none() {
+            match self.spawn(0.0) {
+                Ok(d) => self.dec = Some(d),
+                Err(e) => {
+                    eprintln!("クリップ: {e}");
+                    self.failed = true;
+                    return;
+                }
+            }
+        }
+        let dec = self.dec.as_ref().unwrap();
+        let (fr, eof) = dec.with(|st| (if st.q.is_empty() { None } else { Some(st.take_upto(0)) }, st.eof && st.q.is_empty()));
+        if let Some(fr) = fr {
+            f(&fr.data);
+            self.got_first = true;
+            eprintln!("クリップ {}(静止画): 起動から表示まで {:.0} ms", self.name(), self.spawned.elapsed().as_secs_f64() * 1000.0);
+            self.dec = None;
+        } else if eof {
+            eprintln!("クリップを再生できない: {}", self.file.display());
+            self.failed = true;
+            self.dec = None;
+        }
+    }
+
     fn pos(&self) -> Option<f64> {
+        if self.still {
+            return None;
+        }
         self.cur_pts
     }
 }

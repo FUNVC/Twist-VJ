@@ -205,6 +205,17 @@ pub fn is_video(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// クリップに使える静止画(汎用素材のフォルダと MV のフォルダの探索では拾わない)
+pub const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "webp", "bmp"];
+
+pub fn is_image(p: impl AsRef<Path>) -> bool {
+    p.as_ref()
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| IMAGE_EXT.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
 pub fn list_videos(dir: &str) -> Vec<PathBuf> {
     fn walk(d: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(d) else { return };
