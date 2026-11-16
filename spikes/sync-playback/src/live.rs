@@ -16,6 +16,7 @@ use crate::perf::{Perf, StallMark};
 use crate::play::{draw_text, OV_LINES, OV_SCALE};
 use crate::player::{Player, PlayerCfg};
 use crate::sync::{Event, LockKind, Params};
+use crate::tempo::{Reading, Tempo, TestTempo};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -52,6 +53,18 @@ pub struct LiveCfg {
     pub priority: String,
     /// 011:オフスクリーン経由で描く(比べる用)
     pub offscreen: bool,
+    /// 012:照合の行に tempo がないとき、決まった BPM の解析値が届いたことにする("128" / "128,140@20")
+    pub test_bpm: Option<String>,
+    /// 012:--test-bpm の拍の頭の時刻のばらつき(ms)
+    pub test_bpm_jitter_ms: f64,
+    /// 012:照合の行の tempo を使わず、いつも --test-bpm の値を使う
+    pub test_bpm_force: bool,
+    /// 012:テンポの解析値ごとに標準エラーへ 1 行
+    pub tempo_log: bool,
+    /// 012:これより低い確信度の解析値は使わない
+    pub tempo_min_conf: f64,
+    /// 012:解析値がこの秒数来なければ hold
+    pub tempo_hold_sec: f64,
 }
 
 pub fn epoch_now() -> f64 {
@@ -77,6 +90,9 @@ struct Line {
     #[serde(default)]
     level_db: Option<f64>,
     cands: Vec<LineCand>,
+    /// 012:テンポの解析(任意。形が違っても行は捨てない)
+    #[serde(default)]
+    tempo: Option<Value>,
 }
 
 enum Msg {
@@ -154,6 +170,9 @@ struct Clip {
     fd: f64,
     last_n: Option<u64>,
     stall: StallMark,
+    /// 012:最後に出したフレームの画素を持っておく(拍ごとの切り替えで、裏で流しているものに切り替えたときに出す)
+    keep_last: bool,
+    last: Option<Vec<u8>>,
 }
 
 impl Clip {
@@ -179,6 +198,8 @@ impl Clip {
             fd: 1.0 / 30.0,
             last_n: None,
             stall: StallMark::default(),
+            keep_last: false,
+            last: None,
         }
     }
 
@@ -278,7 +299,13 @@ impl Clip {
                 self.got_first = true;
                 eprintln!("クリップ {}: 起動から最初のフレームまで {:.0} ms", self.name(), self.spawned.elapsed().as_secs_f64() * 1000.0);
             }
-            dec.recycle(fr.data);
+            if self.keep_last {
+                if let Some(old) = self.last.replace(fr.data) {
+                    dec.recycle(old);
+                }
+            } else {
+                dec.recycle(fr.data);
+            }
         }
         // ループ:終わりの 1.5 秒前に次(頭から)を起動しておく
         if self.looping && self.next.is_none() {
@@ -336,6 +363,9 @@ impl Clip {
             f(&fr.data);
             self.got_first = true;
             eprintln!("クリップ {}(静止画): 起動から表示まで {:.0} ms", self.name(), self.spawned.elapsed().as_secs_f64() * 1000.0);
+            if self.keep_last {
+                self.last = Some(fr.data);
+            }
             self.dec = None;
         } else if eof {
             eprintln!("クリップを再生できない: {}", self.file.display());
@@ -429,10 +459,64 @@ impl Folder {
     }
 }
 
+/// 012:拍ごとの切り替え。items の動画はすべて裏で流し続け、見せるもの(index)だけを拍の頭で替える
+struct Seq {
+    items: Vec<Clip>,
+    index: usize,
+    step: u32,
+    /// 最後に数えた「step 拍の区切り」の番号(floor(拍 / step))。None = 次のフレームで数え始める(進めない)
+    boundary: Option<i64>,
+    /// レイヤーのテクスチャにいま入っている絵が、どの item のものか
+    shown: Option<usize>,
+}
+
+impl Seq {
+    /// 拍の位置 beat で区切りを越えていたら進める。越えた区切りの拍(step の倍数)を返す
+    fn advance(&mut self, beat: f64) -> Option<i64> {
+        let k = (beat / self.step as f64).floor() as i64;
+        match self.boundary {
+            None => {
+                self.boundary = Some(k);
+                None
+            }
+            Some(b) if k > b => {
+                self.boundary = Some(k);
+                let n = self.items.len();
+                if n > 1 {
+                    // 隠れていた間に何区切りも進んだときは、その分だけ進める(そのときの拍のスロットを出す)
+                    let d = ((k - b) as usize) % n;
+                    for _ in 0..d {
+                        self.index = self.next_ok(self.index);
+                    }
+                    if d == 0 {
+                        return None;
+                    }
+                    return Some(k * self.step as i64);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// i の次の、再生できる item(全部だめなら i のまま)
+    fn next_ok(&self, i: usize) -> usize {
+        let n = self.items.len();
+        for d in 1..=n {
+            let j = (i + d) % n;
+            if !self.items[j].failed {
+                return j;
+            }
+        }
+        i
+    }
+}
+
 enum Source {
     Empty,
     Clip(Clip),
     Folder(Folder),
+    Seq(Seq),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -520,6 +604,17 @@ struct App {
     mv_stall: StallMark,
     focused: bool,
     refresh_checked: Option<Instant>,
+    // 012
+    tempo: Tempo,
+    test_tempo: Option<TestTempo>,
+    /// 照合の行で本物の tempo を最後に受け取った時刻
+    real_tempo_at: Option<f64>,
+    /// 出力の拍の位置(遅延補正をかけたもの。戻らない)
+    out_beat: f64,
+    /// 切り替えが拍の頭から何 ms ずれたか(フレームの時刻 − 拍の頭の時刻):直近 10 秒と全部
+    sw_recent: std::collections::VecDeque<(Instant, f64)>,
+    sw_all: Vec<f64>,
+    sw_logged: u32,
 }
 
 /// いまの MV の再生速度(実時間 1 秒あたりの MV の秒)。わからなければ 1
@@ -543,6 +638,13 @@ impl App {
                     self.lines += 1;
                     self.last_line = Some(Instant::now());
                     self.last_level = l.level_db.filter(|v| v.is_finite());
+                    if let Some(tv) = l.tempo.as_ref().filter(|v| v.is_object() && !self.cfg.test_bpm_force) {
+                        let g = |k: &str| tv.get(k).and_then(|x| x.as_f64());
+                        if let (Some(bpm), Some(be)) = (g("bpm"), g("beat_epoch")) {
+                            self.real_tempo_at = Some(now);
+                            self.tempo.reading(Reading { bpm, beat_epoch: be, conf: g("conf").unwrap_or(1.0), at: now }, now);
+                        }
+                    }
                     let mut cands = Vec::new();
                     for c in l.cands {
                         let key = match &c.song {
@@ -639,6 +741,9 @@ impl App {
                     self.msg = "relock requested".into();
                 }
                 "0" => self.nudge_ms = 0.0,
+                "t" | "T" => {
+                    self.tempo.tap(now, now);
+                }
                 "1" => self.player.sync.set_interval(None, now),
                 "2" => self.player.sync.set_interval(Some(15.0), now),
                 "3" => self.player.sync.set_interval(Some(30.0), now),
@@ -814,8 +919,137 @@ impl App {
                     self.player.release(now, true);
                 }
             }
+            // 012:マスターテンポ。時刻は制御の読み取りのスレッドで受け取った時刻(_recv_epoch。なければいま)
+            "tap" => {
+                let t = f("_recv_epoch").unwrap_or(now);
+                self.tempo.tap(t, now);
+            }
+            "bpm_adjust" => match f("delta") {
+                Some(d) => self.tempo.adjust(now, d),
+                None => self.error("bpm_adjust: delta がない".into()),
+            },
+            "set_bpm" => match f("bpm").filter(|b| b.is_finite() && *b > 0.0) {
+                Some(b) => self.tempo.set_bpm(now, b),
+                None => self.error("set_bpm: bpm がない".into()),
+            },
+            "tempo_scale" => match f("factor").filter(|x| x.is_finite() && *x > 0.0) {
+                Some(x) => self.tempo.scale_by(now, x),
+                None => self.error("tempo_scale: factor がない".into()),
+            },
+            "beat_resync" => {
+                // 拍の頭は「聞こえた音」の時刻。出力の拍は遅延補正をかけた時刻で数えるので、ここではかけない
+                let t = f("_recv_epoch").unwrap_or(now);
+                self.tempo.resync(t, now);
+            }
+            "tempo_auto" => self.tempo.auto(now),
+            "set_sequence" => {
+                let Some(i) = need_layer(self) else { return };
+                if self.layers[i].auto {
+                    return self.error("set_sequence: auto レイヤーには使えない".into());
+                }
+                let step = v.get("step_beats").and_then(|x| x.as_u64()).unwrap_or(1).clamp(1, 64) as u32;
+                let mut want: Vec<(PathBuf, bool, f64)> = Vec::new();
+                for it in v.get("items").and_then(|x| x.as_array()).map(|a| a.as_slice()).unwrap_or(&[]) {
+                    let Some(file) = it.get("file").and_then(|x| x.as_str()) else {
+                        self.error("set_sequence: file のない item を飛ばした".into());
+                        continue;
+                    };
+                    let path = PathBuf::from(file);
+                    // ないファイルも並びには残す(index が UI の並びとずれないように)。切り替えでは飛ばす
+                    if !path.is_file() {
+                        self.error(format!("set_sequence: ファイルがない(飛ばす): {file}"));
+                    }
+                    let looping = it.get("loop").and_then(|x| x.as_bool()).unwrap_or(true);
+                    let speed = it.get("speed").and_then(|x| x.as_f64()).unwrap_or(1.0);
+                    want.push((path, looping, speed));
+                }
+                self.set_sequence(i, want, step);
+            }
             "" => self.error("cmd がない".into()),
             o => eprintln!("制御: 知らないコマンドを無視した: {o}"),
+        }
+    }
+
+    /// 012:レイヤー i を拍ごとの切り替えにする。前の中身(切り替え・クリップ)で同じもの(ファイル・ループ・速度)は、
+    /// 再生をやり直さずに使い回す
+    fn set_sequence(&mut self, i: usize, want: Vec<(PathBuf, bool, f64)>, step: u32) {
+        let (w, h) = (self.w, self.h);
+        let (old, had_frame) = {
+            let l = &mut self.layers[i];
+            l.pending = None;
+            (std::mem::replace(&mut l.src, Source::Empty), l.has_frame)
+        };
+        // 前の中身を使い回しの候補に。いまテクスチャに入っている絵がどれかも覚える
+        let mut pool: Vec<(Clip, bool)> = Vec::new();
+        let mut old_index = 0;
+        let mut shown_before: Option<String> = None;
+        match old {
+            Source::Seq(sq) => {
+                old_index = sq.index;
+                shown_before = sq.shown.map(|j| sq.items[j].name());
+                for (j, c) in sq.items.into_iter().enumerate() {
+                    pool.push((c, sq.shown == Some(j)));
+                }
+            }
+            Source::Clip(c) => {
+                shown_before = Some(c.name());
+                pool.push((c, had_frame))
+            }
+            _ => {}
+        }
+        if want.is_empty() {
+            self.layers[i].has_frame = false;
+            return;
+        }
+        let mut items: Vec<Clip> = Vec::new();
+        let mut shown = None;
+        let mut reused = 0usize;
+        let mut errs = Vec::new();
+        for (path, looping, speed) in want {
+            let sp = if speed.is_finite() { speed.clamp(0.05, 8.0) } else { 1.0 };
+            let hit = pool.iter().position(|(c, _)| c.file == path && c.looping == looping && (c.speed - sp).abs() < 1e-9 && !c.failed);
+            let c = match hit {
+                Some(k) => {
+                    let (mut c, was_shown) = pool.remove(k);
+                    reused += 1;
+                    if was_shown {
+                        shown = Some(items.len());
+                    }
+                    c.keep_last = true;
+                    c
+                }
+                None => {
+                    self.clip_gen += 10_000;
+                    let mut c = Clip::new(path, looping, sp, w, h, self.clip_gen);
+                    c.keep_last = true;
+                    // すぐ起動しておく(切り替えの瞬間に読み込みで待たせない)
+                    match c.spawn(0.0) {
+                        Ok(d) => c.dec = Some(d),
+                        Err(e) => {
+                            errs.push(format!("set_sequence: {e}"));
+                            c.failed = true;
+                        }
+                    }
+                    c
+                }
+            };
+            items.push(c);
+        }
+        let n = items.len();
+        // いま出している絵が残っていれば、それを出し続ける(次の区切りで次へ)。なければ前の番号の位置から
+        let index = shown.unwrap_or(old_index.min(n - 1));
+        let mut sq = Seq { items, index, step, boundary: None, shown };
+        if sq.items[sq.index].failed {
+            sq.index = sq.next_ok(sq.index);
+        }
+        eprintln!(
+            "set_sequence {}: {} 個(使い回し {}・新しく起動 {})、{} 拍ごと、いまの絵 {:?} → index {}",
+            self.layers[i].id, n, reused, n - reused, step, shown_before, sq.index
+        );
+        // shown が None なら、テクスチャの絵は前の中身のまま(新しい絵が来るまで)
+        self.layers[i].src = Source::Seq(sq);
+        for e in errs {
+            self.error(e);
         }
     }
 
@@ -864,6 +1098,21 @@ impl App {
             el.exit();
             return;
         }
+
+        // 012:マスターテンポ。--test-bpm は本物の tempo が 2 秒来ないときだけ
+        if let Some(tt) = &mut self.test_tempo {
+            if self.real_tempo_at.is_none_or(|t| now - t > 2.0) {
+                if let Some(r) = tt.poll(now) {
+                    self.tempo.reading(r, now);
+                }
+            }
+        }
+        self.tempo.tick(now, dt);
+        let lat = self.cfg.latency_ms / 1000.0;
+        self.out_beat = self.out_beat.max(self.tempo.beat_at(now + lat));
+        // 切り替えは、拍の頭に一番近い出力のフレームで:このフレームの時刻から半フレーム先までに拍の頭が来ていれば、いま切り替える
+        let half = 0.5 / if self.perf.refresh_hz > 1.0 { self.perf.refresh_hz } else { 60.0 };
+        let beat_eval = self.tempo.beat_at(now + lat + half).max(self.out_beat);
 
         // 照合が止まった:汎用素材に戻す
         let age = self.last_line.map(|t| t.elapsed().as_secs_f64()).unwrap_or(f64::INFINITY);
@@ -932,6 +1181,7 @@ impl App {
         let (w, h) = (self.w, self.h);
         let mut errs: Vec<String> = Vec::new();
         let mut stalls = 0u32;
+        let mut switched: Option<i64> = None;
         for l in self.layers.iter_mut().filter(|l| !l.auto) {
             // 連動:MV が出きったら隠す(フェードで)。MV が下がり始めたらすぐ戻す(最後の絵から)
             match l.link {
@@ -999,6 +1249,60 @@ impl App {
                         fo.pause();
                     }
                 }
+                Source::Seq(sq) => {
+                    // 拍は隠れている間も数える(戻ったときは、そのときの拍のスロットを出す)
+                    if let Some(b) = sq.advance(beat_eval) {
+                        switched = Some(b);
+                    }
+                    if visible {
+                        // すべての item を流し続ける。見せるものだけテクスチャに載せる。デコード待ちは見せているものだけ数える
+                        let cur = sq.index;
+                        for (j, c) in sq.items.iter_mut().enumerate() {
+                            if j == cur {
+                                let mut got = false;
+                                if c.tick(now, &mut |d: &[u8]| {
+                                    up(d);
+                                    got = true;
+                                }) {
+                                    stalls += 1;
+                                }
+                                if got {
+                                    sq.shown = Some(j);
+                                    l.has_frame = true;
+                                }
+                            } else {
+                                c.tick(now, &mut |_: &[u8]| {});
+                            }
+                        }
+                        // 切り替えた先の絵(裏で流していたものの最新)を載せる
+                        if sq.shown != Some(cur) {
+                            if let Some(d) = &sq.items[cur].last {
+                                up(d);
+                                sq.shown = Some(cur);
+                                l.has_frame = true;
+                            }
+                        }
+                    } else {
+                        for c in &mut sq.items {
+                            c.pause();
+                        }
+                    }
+                }
+            }
+        }
+        // 切り替えが拍の頭から何 ms ずれたか(このフレームの時刻 − 拍の頭の時刻)
+        if let Some(b) = switched {
+            let tb = self.tempo.time_of(b as f64) - lat;
+            let ms = (now - tb) * 1000.0;
+            let at = Instant::now();
+            self.sw_recent.push_back((at, ms));
+            while self.sw_recent.front().is_some_and(|(t, _)| at.duration_since(*t).as_secs_f64() > 10.0) {
+                self.sw_recent.pop_front();
+            }
+            self.sw_all.push(ms);
+            if self.sw_logged < 8 {
+                self.sw_logged += 1;
+                eprintln!("切り替え: 拍 {b}(bpm {:.2})、拍の頭から {ms:+.2} ms", self.tempo.bpm);
             }
         }
 
@@ -1043,7 +1347,17 @@ impl App {
                 None => "off".to_string(),
                 Some(s) => format!("{s:.0}s"),
             };
-            lines.push(format!("nudge {:+.0}ms  latency {:+.0}ms  reanalysis {iv}", self.nudge_ms, self.cfg.latency_ms));
+            let ob = self.out_beat;
+            lines.push(format!(
+                "nudge {:+.0}ms  latency {:+.0}ms  reanalysis {iv}  tempo {:.2} {} x{} beat {} {}",
+                self.nudge_ms,
+                self.cfg.latency_ms,
+                self.tempo.bpm,
+                self.tempo.source(now).name(),
+                self.tempo.scale,
+                ob.floor(),
+                if ob - ob.floor() < 0.15 { "*" } else { " " }
+            ));
             let ctl = match &self.control {
                 Some(c) => format!("control :{} {}", c.port, if c.connected() { "connected" } else { "waiting" }),
                 None => "control off".into(),
@@ -1055,6 +1369,7 @@ impl App {
                     let f = match &l.src {
                         Source::Clip(c) => c.name(),
                         Source::Folder(fo) => fo.name(),
+                        Source::Seq(sq) => format!("seq{}/{}:{}", sq.index, sq.items.len(), sq.items[sq.index].name()),
                         Source::Empty => if l.auto { "MV".into() } else { "-".into() },
                     };
                     format!("{}:{}({:.1})", ascii(&l.id, 10), ascii(&f, 16), l.opacity * l.factor)
@@ -1136,8 +1451,18 @@ impl App {
             }
         }
         let minimized = self.comp.as_ref().and_then(|c| c.window.is_minimized()).unwrap_or(false);
+        let sw = {
+            let mut v: Vec<f64> = self.sw_recent.iter().map(|x| x.1).collect();
+            if v.is_empty() {
+                String::new()
+            } else {
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let mx = v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+                format!("・切り替え {} 回(拍の頭から 中央 {:+.2} ms・最大のずれ {:.2} ms)", v.len(), v[v.len() / 2], mx)
+            }
+        };
         let extra = format!(
-            "・前面 {}・最小化 {}・レイヤー {} 枚(描いた {})・プレビュー {}",
+            "・前面 {}・最小化 {}・レイヤー {} 枚(描いた {})・プレビュー {}{sw}・テンポ {:.2} {}",
             if self.focused { "はい" } else { "いいえ" },
             if minimized { "はい" } else { "いいえ" },
             self.layers.len(),
@@ -1145,7 +1470,9 @@ impl App {
             match self.preview.as_ref().filter(|p| p.connected()).and_then(|p| p.interval()) {
                 Some(iv) => format!("{:.0}/秒", 1.0 / iv),
                 None => "なし".into(),
-            }
+            },
+            self.tempo.bpm,
+            self.tempo.source(now).name()
         );
         self.perf.maybe_log(&extra);
 
@@ -1219,6 +1546,10 @@ impl App {
                             Some(c) => (Some(path_str(&c.file)), c.pos(), c.duration),
                             None => (fo.files.get(fo.idx).map(|p| path_str(p)), None, None),
                         },
+                        Source::Seq(sq) => {
+                            let c = &sq.items[sq.index];
+                            (Some(path_str(&c.file)), c.pos(), c.duration)
+                        }
                     }
                 };
                 let (pos, dur) = if file.is_some() { (pos, dur) } else { (None, None) };
@@ -1235,6 +1566,15 @@ impl App {
                 if let Some(p) = &l.pending {
                     v["starting"] = json!(path_str(&p.file));
                 }
+                // 012
+                v["sequence"] = match &l.src {
+                    Source::Seq(sq) => json!({
+                        "files": sq.items.iter().map(|c| path_str(&c.file)).collect::<Vec<_>>(),
+                        "index": sq.index,
+                        "step_beats": sq.step,
+                    }),
+                    _ => Value::Null,
+                };
                 v
             })
             .collect();
@@ -1243,9 +1583,23 @@ impl App {
         if let (Some(o), Value::Object(p)) = (output.as_object_mut(), perf) {
             o.extend(p);
         }
+        // 012:マスターテンポ。拍の数と位置は出力の拍(遅延補正をかけたもの。切り替えと同じ)
+        let ob = self.out_beat;
+        let det = self.tempo.last.filter(|r| now - r.at <= self.tempo.hold_sec);
+        let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
+        let tempo = json!({
+            "bpm": r3(self.tempo.bpm),
+            "source": self.tempo.source(now).name(),
+            "beat_count": ob.floor() as i64,
+            "beat_phase": r3(ob - ob.floor()),
+            "detected_bpm": det.map(|r| r3(r.bpm)),
+            "detected_conf": det.map(|r| r3(r.conf)),
+            "scale": self.tempo.scale,
+        });
         json!({
             "type": "state",
             "time": now,
+            "tempo": tempo,
             "match": mt,
             "matcher": {
                 "alive": !self.eof && self.last_line.is_some() && age <= self.cfg.stale_sec,
@@ -1395,6 +1749,18 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
         _ => None,
     };
     let player = Player::with_paths(HashMap::new(), params, pcfg);
+    let mut tempo = Tempo::new(epoch_now(), 120.0);
+    tempo.min_conf = cfg.tempo_min_conf;
+    tempo.hold_sec = cfg.tempo_hold_sec;
+    tempo.log = cfg.tempo_log;
+    let test_tempo = match &cfg.test_bpm {
+        Some(s) => {
+            let t = TestTempo::parse(s, cfg.test_bpm_jitter_ms, epoch_now())?;
+            eprintln!("テンポ: 照合の行に tempo がないときは --test-bpm {s} の値を使う");
+            Some(t)
+        }
+        None => None,
+    };
     let el = EventLoop::new().map_err(|e| format!("event loop: {e}"))?;
     el.set_control_flow(ControlFlow::Poll);
     let mut child = None;
@@ -1481,6 +1847,13 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
         mv_stall: StallMark::default(),
         focused: false,
         refresh_checked: None,
+        tempo,
+        test_tempo,
+        real_tempo_at: None,
+        out_beat: 0.0,
+        sw_recent: std::collections::VecDeque::new(),
+        sw_all: Vec::new(),
+        sw_logged: 0,
     };
     let r = el.run_app(&mut app).map_err(|e| format!("event loop: {e}"));
     if let Some(mut c) = child {
@@ -1512,5 +1885,15 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
         app.nudge_ms
     );
     println!("   フレームの内訳: MV {}、汎用素材 {}、切り替え中 {}、黒 {}", app.n_mv, app.n_gen, app.n_mix, app.n_black);
+    if !app.sw_all.is_empty() {
+        let mut v = app.sw_all.clone();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+        let mx = v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        println!(
+            "   拍ごとの切り替え {} 回: 拍の頭から 最小 {:+.2} / 中央 {:+.2} / 最大 {:+.2} ms(絶対値の最大 {:.2} ms)、最後のテンポ {:.2} BPM",
+            v.len(), v[0], q(0.5), v[v.len() - 1], mx, app.tempo.bpm
+        );
+    }
     Ok(())
 }

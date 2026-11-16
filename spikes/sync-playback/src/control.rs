@@ -119,8 +119,11 @@ fn session(s: TcpStream, id: u64, sh: Arc<Shared>, tx: Sender<serde_json::Value>
             if line.is_empty() {
                 continue;
             }
+            // 012:受け取った時刻(タップ・拍の頭の合わせ直しは、描画のフレームを待たずにこの時刻で数える)
+            let recv = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
             match serde_json::from_str::<serde_json::Value>(line) {
-                Ok(v) if v.is_object() => {
+                Ok(mut v) if v.is_object() => {
+                    v["_recv_epoch"] = serde_json::json!(recv);
                     if tx.send(v).is_err() {
                         break;
                     }
