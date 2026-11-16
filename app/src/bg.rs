@@ -34,7 +34,8 @@ pub enum Bg {
     Line(Incoming),
     EnginePort(u16, u16),
     Library(LibEvent),
-    Devices(Vec<String>),
+    /// 音声入力の一覧(取れなかったときは理由)
+    Devices(Result<Vec<crate::tools::Device>, String>),
     Picked { purpose: String, paths: Vec<PathBuf> },
     Thumb { file: String, w: u32, h: u32, rgba: Vec<u8> },
     Preview { w: u32, h: u32, rgba: Vec<u8> },

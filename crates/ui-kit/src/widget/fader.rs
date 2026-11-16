@@ -255,9 +255,22 @@ impl<'a, Message: Clone, Renderer: renderer::Renderer> Widget<Message, Theme, Re
                 shell.request_redraw();
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if hovered => {
+                // Shift+ホイールを横の送りとして届ける環境があるので、縦が 0 なら横を使う
                 let notches = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => *y,
-                    mouse::ScrollDelta::Pixels { y, .. } => y.signum(),
+                    mouse::ScrollDelta::Lines { x, y } => {
+                        if *y != 0.0 {
+                            *y
+                        } else {
+                            *x
+                        }
+                    }
+                    mouse::ScrollDelta::Pixels { x, y } => {
+                        if *y != 0.0 {
+                            y.signum()
+                        } else {
+                            x.signum()
+                        }
+                    }
                 };
                 let step = if state.modifiers.shift() { WHEEL_STEP_FINE } else { WHEEL_STEP };
                 let v = self.clamp(self.value + notches * step * self.span());

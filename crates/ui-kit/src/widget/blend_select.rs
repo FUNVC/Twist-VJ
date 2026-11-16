@@ -22,6 +22,23 @@ impl BlendMode {
     /// すべて(表示順)
     pub const ALL: [BlendMode; 6] =
         [Self::Normal, Self::Add, Self::Screen, Self::Multiply, Self::Overlay, Self::Lighten];
+
+    /// 制御プロトコルなどで使う小文字の名前(`normal` / `add` …)
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Add => "add",
+            Self::Screen => "screen",
+            Self::Multiply => "multiply",
+            Self::Overlay => "overlay",
+            Self::Lighten => "lighten",
+        }
+    }
+
+    /// [`BlendMode::id`] の逆。知らない名前は `None`
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.id() == id)
+    }
 }
 
 impl std::fmt::Display for BlendMode {
@@ -35,7 +52,16 @@ pub fn blend_select<'a, Message: Clone + 'a>(
     selected: BlendMode,
     on_select: impl Fn(BlendMode) -> Message + 'a,
 ) -> Element<'a, Message> {
-    pick_list(BlendMode::ALL, Some(selected), on_select)
+    blend_select_of(&BlendMode::ALL, selected, on_select)
+}
+
+/// 項目を絞った版(エンジンが対応しているものだけ出すとき)
+pub fn blend_select_of<'a, Message: Clone + 'a>(
+    options: &[BlendMode],
+    selected: BlendMode,
+    on_select: impl Fn(BlendMode) -> Message + 'a,
+) -> Element<'a, Message> {
+    pick_list(options.to_vec(), Some(selected), on_select)
         .width(px(comp::BLEND_SELECT_WIDTH))
         .padding([(dim::SIZE_CONTROL_SM - text::LABEL.line_height) / 2.0 - dim::BORDER_WIDTH, dim::SPACING_8])
         .font(text::LABEL.font)

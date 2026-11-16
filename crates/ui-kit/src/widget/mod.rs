@@ -23,7 +23,7 @@ mod toggle;
 pub mod interaction;
 
 pub use badge::{badge, Tone};
-pub use blend_select::{blend_select, BlendMode};
+pub use blend_select::{blend_select, blend_select_of, BlendMode};
 pub use button::{button, button_style, icon_button, Variant};
 pub use confidence_meter::{confidence_meter, Confidence};
 pub use fader::{fader, Fader, Orientation};
@@ -33,7 +33,7 @@ pub use level_meter::{level_meter, LevelState};
 pub use number_field::{input_style, number_field};
 pub use panel_header::panel_header;
 pub use parameter_row::parameter_row;
-pub use segmented::{segmented, Side};
+pub use segmented::{segmented, segmented_options, Side};
 pub use state_badge::{state_badge, BadgeState};
 pub use tab::tab;
 pub use toggle::toggle;

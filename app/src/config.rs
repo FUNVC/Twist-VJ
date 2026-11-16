@@ -23,6 +23,7 @@ pub fn data_dir() -> PathBuf {
 pub struct Config {
     pub mv_dir: String,
     pub generic_dir: String,
+    /// 音声入力の機器の名前(番号は保存しない。空 = 既定の入力)
     pub device: String,
     pub display: usize,
     pub fullscreen: bool,
@@ -34,6 +35,9 @@ pub struct Config {
     pub engine_port: u16,
     pub preview_port: u16,
     pub library_open: bool,
+    /// 古い設定にあった番号(既定の入力として読んだことを画面に出す。保存しない)
+    #[serde(skip)]
+    pub legacy_device: Option<String>,
 }
 
 impl Default for Config {
@@ -51,6 +55,7 @@ impl Default for Config {
             engine_port: 0,
             preview_port: 0,
             library_open: true,
+            legacy_device: None,
         }
     }
 }
@@ -61,6 +66,15 @@ fn ui_config_path() -> PathBuf {
 
 impl Config {
     pub fn load() -> Self {
+        let mut c = Self::load_raw();
+        // 古い設定(番号だけ)は既定の入力として読む。番号は機器の抜き差しで変わり、道具ごとにも違う
+        if is_device_number(&c.device) {
+            c.legacy_device = Some(std::mem::take(&mut c.device));
+        }
+        c
+    }
+
+    fn load_raw() -> Self {
         if let Ok(s) = std::fs::read_to_string(ui_config_path()) {
             if let Ok(c) = serde_json::from_str(s.trim_start_matches('\u{feff}')) {
                 return c;
@@ -177,6 +191,11 @@ impl SetFile {
     }
 }
 
+pub fn is_device_number(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+}
+
 pub const VIDEO_EXT: [&str; 6] = ["mp4", "mkv", "mov", "webm", "avi", "m4v"];
 
 pub fn is_video(p: &Path) -> bool {
@@ -192,7 +211,7 @@ pub fn list_videos(dir: &str) -> Vec<PathBuf> {
         for e in rd.flatten() {
             let p = e.path();
             if p.is_dir() {
-                if depth < 3 {
+                if depth < 8 {
                     walk(&p, depth + 1, out);
                 }
             } else if is_video(&p) {

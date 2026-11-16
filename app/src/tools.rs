@@ -69,21 +69,94 @@ pub fn library_files(lib: &Path) -> Vec<String> {
     arr.iter().filter_map(|x| x.get("path").and_then(|p| p.as_str()).map(|p| p.to_string())).collect()
 }
 
+/// 音声入力の機器(matcher-live.exe --list-devices の 1 行)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Device {
+    pub name: String,
+    pub default: bool,
+}
+
+/// 一覧を取る。--json を知らない古い版は、人向けの表示(「  4: 名前  (2ch, …) [既定の入力]」)から読む
 pub fn list_devices(matcher: PathBuf) {
     std::thread::spawn(move || {
-        let mut c = Command::new(&matcher);
-        c.arg("--list-devices").stdin(Stdio::null()).stderr(Stdio::null());
-        let out = hidden(&mut c).output();
-        let list = match out {
-            Ok(o) => String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| l.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit()))
-                .map(|l| l.trim().to_string())
-                .collect(),
-            Err(e) => vec![format!("(一覧を取れません: {e})")],
+        let run = |json: bool| -> Result<String, String> {
+            let mut c = Command::new(&matcher);
+            c.arg("--list-devices");
+            if json {
+                c.arg("--json");
+            }
+            c.stdin(Stdio::null()).stderr(Stdio::null());
+            hidden(&mut c).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).map_err(|e| e.to_string())
         };
-        bg::send(Bg::Devices(list));
+        let res = run(true).map(|out| {
+            let mut v = parse_devices_json(&out);
+            if v.is_empty() {
+                v = run(false).map(|o| parse_devices_text(&o)).unwrap_or_default();
+            }
+            v
+        });
+        bg::send(Bg::Devices(res));
     });
+}
+
+pub fn parse_devices_json(out: &str) -> Vec<Device> {
+    out.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+        .filter_map(|v| {
+            Some(Device {
+                name: v.get("name")?.as_str()?.to_string(),
+                default: v.get("default").and_then(|x| x.as_bool()).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+pub fn parse_devices_text(out: &str) -> Vec<Device> {
+    out.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let (num, rest) = l.split_once(':')?;
+            num.trim().parse::<usize>().ok()?;
+            let default = rest.contains("[既定の入力]");
+            let name = rest.rsplit_once("  (").map(|(n, _)| n).unwrap_or(rest).trim().to_string();
+            Some(Device { name, default })
+        })
+        .collect()
+}
+
+/// 照合の側のログ(matcher.log)から、いま使っている入力の名前と、既定の入力に落ちたかを読む
+pub fn input_from_log(log: &Path, since: std::time::SystemTime) -> Option<(String, bool)> {
+    let m = std::fs::metadata(log).ok()?;
+    if m.modified().ok()? < since {
+        return None;
+    }
+    let mut f = std::fs::File::open(log).ok()?;
+    let len = m.len();
+    // 先頭の数 KB に入力の行がある(再接続したときは後ろにも出る)
+    let mut head = vec![0u8; len.min(16 * 1024) as usize];
+    f.read_exact(&mut head).ok()?;
+    let mut text = String::from_utf8_lossy(&head).into_owned();
+    if len > 16 * 1024 {
+        use std::io::{Seek, SeekFrom};
+        let start = len.saturating_sub(16 * 1024).max(16 * 1024);
+        if f.seek(SeekFrom::Start(start)).is_ok() {
+            let mut tail = Vec::new();
+            let _ = f.read_to_end(&mut tail);
+            text.push('\n');
+            text.push_str(&String::from_utf8_lossy(&tail));
+        }
+    }
+    let mut name = None;
+    let mut fell = false;
+    for l in text.lines() {
+        let body = l.split_once("] ").map(|(_, b)| b).unwrap_or(l);
+        if let Some(r) = body.strip_prefix("入力: ") {
+            name = Some(r.split("  ").next().unwrap_or(r).trim().to_string());
+        } else if body.starts_with("警告:") && body.contains("既定の入力") {
+            fell = true;
+        }
+    }
+    name.map(|n| (n, fell))
 }
 
 /// PowerShell のダイアログでフォルダ・ファイルを選ぶ(新しいソフトを入れずに済ませる)

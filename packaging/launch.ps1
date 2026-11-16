@@ -26,6 +26,47 @@ function Pick-Folder([string]$title, [string]$start) {
     return $null
 }
 
+# 音声入力の一覧(名前と既定かどうか)。番号は機器の抜き差しで変わるので、設定には名前を保存する
+function Get-Devices {
+    $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $lines = & $Matcher --list-devices --json 2>$null
+    $ErrorActionPreference = $eap
+    $list = @()
+    foreach ($l in $lines) { try { $list += ($l | ConvertFrom-Json) } catch {} }
+    return ,$list
+}
+
+function Is-Number([string]$s) { return ($s -match '^\s*\d+\s*$') }
+
+function Pick-Device($cfg) {
+    $devs = Get-Devices
+    if ($devs.Count -eq 0) { Write-Host '   (入力の一覧を取れません。既定の入力を使います)' -ForegroundColor Yellow; return '' }
+    for ($i = 0; $i -lt $devs.Count; $i++) {
+        $mark = if ($devs[$i].default) { ' [既定の入力]' } else { '' }
+        Write-Host ("   {0,2}: {1}{2}" -f $i, $devs[$i].name, $mark)
+    }
+    while ($true) {
+        $a = (Read-Host '   使う入力の番号(Enter = 既定の入力)').Trim()
+        if (-not $a) { return '' }
+        if ((Is-Number $a) -and [int]$a -lt $devs.Count) { return $devs[[int]$a].name }
+        Write-Host "   $a は一覧にありません。上の番号から選んでください" -ForegroundColor Yellow
+    }
+}
+
+# 保存されている音声入力を確かめる。古い設定(番号だけ)や見つからない名前は、既定の入力に落ちることを知らせる
+function Check-Device($cfg) {
+    if (-not $cfg.device) { return }
+    if (Is-Number $cfg.device) {
+        Write-Host "注意: 古い設定の音声入力の番号「$($cfg.device)」は使えません。既定の入力を使います(S で選び直せます)" -ForegroundColor Yellow
+        $cfg.device = ''
+        return
+    }
+    $devs = Get-Devices
+    if ($devs.Count -gt 0 -and -not ($devs | Where-Object { $_.name -eq $cfg.device })) {
+        Write-Host "注意: 音声入力「$($cfg.device)」が見つかりません。既定の入力を使います(機器をつなぐか、S で選び直す)" -ForegroundColor Yellow
+    }
+}
+
 function Run-Setup($cfg) {
     Write-Host ''
     Write-Host '== 設定 ==' -ForegroundColor Cyan
@@ -41,9 +82,7 @@ function Run-Setup($cfg) {
     Write-Host ("   汎用素材: " + $(if ($g) { $g } else { '(なし・黒)' }))
 
     Write-Host '3) 音声入力'
-    & $Matcher --list-devices
-    $a = Read-Host '   使う入力の番号(Enter = 既定の入力)'
-    $cfg.device = $a.Trim()
+    $cfg.device = Pick-Device $cfg
 
     Write-Host '4) 出力先のディスプレイ'
     $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
@@ -57,8 +96,8 @@ function Run-Setup($cfg) {
 }
 
 function Lib-Signature([string]$dir) {
-    $files = Get-ChildItem -LiteralPath $dir -File | Where-Object { $VideoExt -contains $_.Extension.ToLower() } | Sort-Object Name
-    return (($files | ForEach-Object { "$($_.Name)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }) -join "`n") + "`n" + $dir
+    $files = Get-ChildItem -LiteralPath $dir -File -Recurse | Where-Object { $VideoExt -contains $_.Extension.ToLower() } | Sort-Object FullName
+    return (($files | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }) -join "`n") + "`n" + $dir
 }
 
 function Ensure-Library($cfg) {
@@ -66,7 +105,8 @@ function Ensure-Library($cfg) {
     $sigPath = Join-Path $Data 'library.sig'
     $old = if (Test-Path $sigPath) { Get-Content -Raw -Path $sigPath -Encoding UTF8 } else { '' }
     if ($sig.Trim() -eq $old.Trim() -and (Test-Path $LibDir)) { Write-Host '照合データ: 変更なし'; return }
-    $n = (Get-ChildItem -LiteralPath $cfg.mv_dir -File | Where-Object { $VideoExt -contains $_.Extension.ToLower() }).Count
+    $n = @(Get-ChildItem -LiteralPath $cfg.mv_dir -File -Recurse | Where-Object { $VideoExt -contains $_.Extension.ToLower() }).Count
+    if ($n -eq 0) { throw "MV のフォルダに動画が見つかりません: $($cfg.mv_dir)(S で選び直す)" }
     Write-Host "照合データを作っています($n 本。1 本あたり数秒)…" -ForegroundColor Cyan
     if (Test-Path $LibDir) { Remove-Item -Recurse -Force $LibDir }
     & $Builder $cfg.mv_dir $LibDir
@@ -80,6 +120,7 @@ if (Test-Path $CfgPath) {
     foreach ($k in 'mv_dir', 'generic_dir', 'device', 'display') { if ($null -ne $j.$k) { $cfg.$k = $j.$k } }
 }
 if ($Setup -or -not $cfg.mv_dir -or -not (Test-Path $cfg.mv_dir)) { $cfg = Run-Setup $cfg }
+Check-Device $cfg
 
 while ($true) {
     Write-Host ''
@@ -87,17 +128,21 @@ while ($true) {
     Write-Host "  MV          : $($cfg.mv_dir)"
     Write-Host ("  汎用素材    : " + $(if ($cfg.generic_dir) { $cfg.generic_dir } else { '(なし・黒)' }))
     Write-Host ("  音声入力    : " + $(if ($cfg.device) { $cfg.device } else { '既定の入力' }))
+    $gn = if ($cfg.generic_dir -and (Test-Path $cfg.generic_dir)) { @(Get-ChildItem -LiteralPath $cfg.generic_dir -File -Recurse | Where-Object { $VideoExt -contains $_.Extension.ToLower() }).Count } else { 0 }
+    if ($cfg.generic_dir) { Write-Host "  (汎用素材の動画 $gn 本)" }
     Write-Host "  ディスプレイ: $($cfg.display)"
     Write-Host ''
     Write-Host '  Enter = フルスクリーンで開始   W = 窓で試す   S = 設定し直す   Q = やめる'
     $a = if ($Window) { 'w' } else { (Read-Host '>').Trim().ToLower() }
     if ($a -eq 'q') { exit 0 }
-    if ($a -eq 's') { $cfg = Run-Setup $cfg; continue }
+    if ($a -eq 's') { $cfg = Run-Setup $cfg; Check-Device $cfg; continue }
 
     Ensure-Library $cfg
 
     # 照合の側の起動コマンドは .cmd に書く(空白や日本語を含むパスの引用符が崩れないように)
-    $dev = if ($cfg.device) { " --device `"$($cfg.device)`"" } else { '' }
+    # 音声入力は名前で、環境変数で渡す(.cmd に書くと日本語や記号が崩れることがある)
+    $env:MATCHER_DEVICE = $cfg.device
+    $dev = ''
     $cmdPath = Join-Path $Data 'run_matcher.cmd'
     $log = Join-Path $Data 'matcher.log'
     $body = "@echo off`r`nchcp 65001 >nul`r`nset FFMPEG=$($env:FFMPEG)`r`n`"$Matcher`" `"$LibDir`"$dev 2>`"$log`"`r`n"

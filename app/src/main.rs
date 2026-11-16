@@ -42,6 +42,63 @@ pub struct Args {
     pub shot_after: Option<f64>,
 }
 
+const USAGE: &str = "使い方: app.exe [オプション]
+  (引数なしで起動すると操作画面が開き、エンジンを起動またはつなぎ直す)
+
+  --window                エンジンを窓で出す(設定は変えない)
+  --settings              設定パネルを開いた状態で始める
+  --first-run             はじめて開いたときの画面にする(MV のフォルダを空として扱う)
+  --size 1600x900         窓の大きさ
+  --bin-dir <フォルダ>    player.exe・matcher-live.exe・build-library.exe・ffmpeg.exe の場所
+  --player / --matcher / --builder / --ffmpeg <ファイル>   それぞれの場所
+  --library <フォルダ>    照合データの場所
+確かめる用:
+  --fake-engine           偽のエンジンにつなぐ(設定を保存しない)
+  --fake-state <状態>     偽のエンジンの状態(locked など)
+  --screenshot <png>      画面を写して終わる(--shot-after 秒 で待つ時間)
+  --exit-after <秒>       この秒数で終わる
+  --stop-engine-on-exit   終わるときにエンジンも止める
+  --help                  これを出して終わる
+環境変数:
+  APP_DATA_DIR            設定とデータの置き場所(既定は %LOCALAPPDATA%\\vj-preview)
+  ENGINE_BIN_DIR / ENGINE_PLAYER / ENGINE_MATCHER / ENGINE_BUILDER / ENGINE_FFMPEG
+";
+
+/// 窓を開かずに文字を出して終わる(GUI の実行ファイルなので、呼び出したコンソールにつなぐ)
+fn print_and_exit(msg: &str, code: i32) -> ! {
+    attach_console();
+    use std::io::Write;
+    if code == 0 {
+        let _ = std::io::stdout().write_all(msg.as_bytes());
+        let _ = std::io::stdout().flush();
+    } else {
+        let _ = std::io::stderr().write_all(msg.as_bytes());
+        let _ = std::io::stderr().flush();
+    }
+    std::process::exit(code)
+}
+
+#[cfg(windows)]
+fn attach_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(pid: u32) -> i32;
+        fn GetStdHandle(n: u32) -> isize;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // 出力がファイルや管につながっていればそのまま使う。なければ呼び出したコンソールにつなぐ
+    unsafe {
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h == 0 || h == -1 {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_console() {}
+
 fn parse_args() -> Args {
     let mut a = Args { size: (1600.0, 900.0), fake_state: "locked".into(), ..Default::default() };
     let v: Vec<String> = std::env::args().skip(1).collect();
@@ -58,6 +115,7 @@ fn parse_args() -> Args {
             v.get(*i).cloned()
         };
         match v[i].as_str() {
+            "--help" | "-h" | "/?" | "-?" => print_and_exit(USAGE, 0),
             "--fake-engine" => a.fake = true,
             "--fake-state" => a.fake_state = next(&mut i).unwrap_or_default(),
             "--screenshot" => a.screenshot = next(&mut i).map(PathBuf::from),
@@ -80,7 +138,7 @@ fn parse_args() -> Args {
                     }
                 }
             }
-            other => eprintln!("知らない引数: {other}"),
+            other => print_and_exit(&format!("知らない引数: {other}\n\n{USAGE}"), 2),
         }
         i += 1;
     }
@@ -193,6 +251,9 @@ pub enum Msg {
     AddLayer,
     RemoveLayer(String),
     MoveLayer(String, i32),
+    /// ドラッグで並べ替える:つまみを押した / マウスを離した
+    DragLayer(String),
+    DragEnd,
     PickClips(String),
     RemoveClip(String, usize),
     ToggleClipLoop(String, usize),
@@ -224,10 +285,24 @@ pub struct App {
     pub error: Option<(String, Instant)>,
     pub notice: Option<(String, Instant)>,
     pub settings_open: bool,
-    pub devices: Vec<String>,
+    pub devices: Vec<tools::Device>,
+    /// 一覧を取れたか(取れなかったときは理由)
+    pub devices_state: Option<Result<(), String>>,
+    /// 照合の側のログから読んだ、いま使っている入力(名前、既定の入力に落ちたか)
+    pub input_log: Option<(String, bool)>,
+    pub engine_started_wall: std::time::SystemTime,
+    pub last_poll: Instant,
+    /// 入力が無音になった時刻
+    pub silent_since: Option<Instant>,
+    /// 照合データに入っている曲の数
+    pub lib_songs: usize,
+    /// 汎用素材のフォルダの動画の本数
+    pub generic_count: usize,
     pub lib: Library,
     pub swap_pending: bool,
     pub hover_layer: Option<String>,
+    /// 並べ替えのためにドラッグしているレイヤー
+    pub dragging: Option<String>,
     pub hover_clip: Option<(String, usize)>,
     pub flash: Option<(String, usize, Instant)>,
     pub key_flash: Option<(&'static str, Instant)>,
@@ -279,9 +354,17 @@ impl App {
             error: None,
             notice: None,
             devices: vec![],
+            devices_state: None,
+            input_log: None,
+            engine_started_wall: std::time::UNIX_EPOCH,
+            last_poll: now,
+            silent_since: None,
+            lib_songs: 0,
+            generic_count: 0,
             lib: Library::default(),
             swap_pending: false,
             hover_layer: None,
+            dragging: None,
             hover_clip: None,
             flash: None,
             key_flash: None,
@@ -297,6 +380,7 @@ impl App {
             win_width: 1600.0,
         };
         app.refresh_library_list();
+        app.refresh_counts();
         // エンジン
         let fake_port = app.args.fake.then(|| fake::spawn(app.args.fake_state == "locked"));
         let mut opts = app.engine_opts();
@@ -305,8 +389,14 @@ impl App {
         if !app.args.fake {
             engine::PREVIEW_PORT.store(app.cfg.preview_port, std::sync::atomic::Ordering::Relaxed);
             tools::preview();
-            tools::list_devices(app.paths.matcher.clone());
             app.check_library_on_start();
+        }
+        // 偽のエンジンのときも、照合の側の実行ファイルがあれば本物の一覧を出す
+        if app.paths.matcher.is_file() {
+            tools::list_devices(app.paths.matcher.clone());
+        } else if app.args.fake {
+            app.devices = vec![tools::Device { name: "マイク (偽の入力)".into(), default: true }];
+            app.devices_state = Some(Ok(()));
         }
         (app, Task::none())
     }
@@ -342,6 +432,54 @@ impl App {
         }
         o.swap_library = swap;
         engine::control(engine::Ctl::Restart(o));
+    }
+
+    fn refresh_counts(&mut self) {
+        self.lib_songs = tools::library_files(&self.paths.library).len();
+        self.generic_count = if self.cfg.generic_dir.is_empty() { 0 } else { config::list_videos(&self.cfg.generic_dir).len() };
+    }
+
+    /// いま使っている(使うはずの)音声入力の名前と、困ったときの知らせ
+    pub fn input_info(&self) -> (String, Option<String>) {
+        let def = self.devices.iter().find(|d| d.default).map(|d| d.name.clone());
+        let def_label = def.clone().map(|n| format!("既定の入力({n})")).unwrap_or_else(|| "既定の入力".into());
+        let legacy = self.cfg.legacy_device.as_ref().map(|n| {
+            format!("⚠ 古い設定の音声入力の番号「{n}」は使えないため、既定の入力を使っています。F2 → 音声入力 で機器を選び、「適用して起動し直す」を押してください")
+        });
+        let missing = |using: &str| {
+            format!("⚠ 保存されていた音声入力「{}」が見つからないため、既定の入力「{using}」を使っています。機器をつなぎ直すか、F2 → 音声入力 で選び直して「適用して起動し直す」", self.cfg.device)
+        };
+        if let Some((n, fell)) = &self.input_log {
+            let warn = if *fell && !self.cfg.device.is_empty() { Some(missing(n)) } else { legacy };
+            return (n.clone(), warn);
+        }
+        if self.cfg.device.is_empty() {
+            return (def_label, legacy);
+        }
+        let known = self.devices.iter().any(|d| d.name == self.cfg.device);
+        if matches!(self.devices_state, Some(Ok(()))) && !known {
+            return (def_label.clone(), Some(missing(def.as_deref().unwrap_or("既定の入力"))));
+        }
+        (self.cfg.device.clone(), None)
+    }
+
+    /// 2 秒ごと:照合の側のログ、照合データの曲数、無音の続き
+    fn poll(&mut self) {
+        if self.last_poll.elapsed().as_secs_f64() >= 2.0 {
+            self.last_poll = Instant::now();
+            if !self.args.fake && self.st.is_some() {
+                self.input_log = tools::input_from_log(&config::data_dir().join("matcher.log"), self.engine_started_wall);
+            }
+            if !self.lib.building {
+                self.lib_songs = tools::library_files(&self.paths.library).len();
+            }
+        }
+        let silent = self.st.as_ref().is_some_and(|s| s.matcher.alive && s.matcher.level_db.is_some_and(|d| d < -55.0));
+        if !silent {
+            self.silent_since = None;
+        } else if self.silent_since.is_none() {
+            self.silent_since = Some(Instant::now());
+        }
     }
 
     pub fn first_run(&self) -> bool {
@@ -402,6 +540,11 @@ impl App {
 
     fn rebuild_library(&mut self) {
         if self.cfg.mv_dir.is_empty() || self.lib.building {
+            return;
+        }
+        if self.lib.files.is_empty() {
+            self.lib.message = format!("このフォルダに動画が見つかりません: {}", self.cfg.mv_dir);
+            self.error = Some((self.lib.message.clone(), Instant::now()));
             return;
         }
         self.lib.building = true;
@@ -698,9 +841,9 @@ impl App {
             Msg::PickMvDir => tools::pick("mv_dir", true, &self.cfg.mv_dir),
             Msg::PickGenericDir => tools::pick("generic_dir", true, &self.cfg.generic_dir),
             Msg::SetDevice(d) => {
-                // 「 12: 名前 (…)」→ 番号
-                let num = d.split(':').next().unwrap_or("").trim().to_string();
-                self.cfg.device = if d.starts_with("既定") { String::new() } else { num };
+                // 一覧の文字はそのまま機器の名前(先頭の「既定の入力」だけは空 = 既定)
+                self.cfg.device = if d.starts_with(view::DEFAULT_INPUT) { String::new() } else { d };
+                self.cfg.legacy_device = None;
                 self.cfg.save();
                 self.notice("音声入力を変えました。「適用して起動し直す」で反映します");
             }
@@ -719,7 +862,10 @@ impl App {
                 self.cfg.save();
                 self.restart_engine(None);
             }
-            Msg::RebuildLibrary => self.rebuild_library(),
+            Msg::RebuildLibrary => {
+                self.refresh_library_list();
+                self.rebuild_library();
+            }
             Msg::StopEngine => engine::control(engine::Ctl::Stop),
             Msg::HoverLayer(l) => self.hover_layer = l,
             Msg::HoverClip(c) => {
@@ -796,6 +942,21 @@ impl App {
                     }
                 }
             }
+            Msg::DragLayer(l) => self.dragging = Some(l),
+            Msg::DragEnd => {
+                if let (Some(src), Some(dst)) = (self.dragging.take(), self.hover_layer.clone()) {
+                    let i = self.set.layers.iter().position(|x| x.id == src);
+                    let j = self.set.layers.iter().position(|x| x.id == dst);
+                    if let (Some(i), Some(j)) = (i, j) {
+                        if i != j {
+                            let x = self.set.layers.remove(i);
+                            self.set.layers.insert(j, x);
+                            engine::send(cmd::move_layer(&src, j));
+                            self.mark_dirty();
+                        }
+                    }
+                }
+            }
             Msg::PickClips(l) => {
                 let start = self.set_layer(&l).and_then(|x| x.clips.last()).and_then(|c| Path::new(&c.file).parent().map(|p| p.to_string_lossy().into_owned())).unwrap_or_else(|| self.cfg.generic_dir.clone());
                 tools::pick(&format!("clips:{l}"), false, &start);
@@ -855,6 +1016,7 @@ impl App {
         match ev {
             Bg::Tick => {
                 self.now = Instant::now();
+                self.poll();
                 if let Some((_, t)) = &self.error {
                     if t.elapsed().as_secs() > 15 {
                         self.error = None;
@@ -883,6 +1045,8 @@ impl App {
             Bg::Conn(c) => {
                 if c == Conn::Starting {
                     self.engine_fresh = true;
+                    self.engine_started_wall = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+                    self.input_log = None;
                 }
                 if c != Conn::Connected {
                     self.st = None;
@@ -953,7 +1117,13 @@ impl App {
                     }
                 }
             },
-            Bg::Devices(d) => self.devices = d,
+            Bg::Devices(d) => match d {
+                Ok(v) => {
+                    self.devices = v;
+                    self.devices_state = Some(Ok(()));
+                }
+                Err(e) => self.devices_state = Some(Err(e)),
+            },
             Bg::Picked { purpose, paths } => {
                 let first = paths.first().cloned();
                 match purpose.as_str() {
@@ -967,7 +1137,14 @@ impl App {
                                 }
                                 self.cfg.save();
                                 self.refresh_library_list();
-                                self.rebuild_library();
+                                self.refresh_counts();
+                                if self.lib.files.is_empty() {
+                                    self.lib.message = "このフォルダに動画が見つかりません".into();
+                                    self.error = Some((format!("このフォルダに動画が見つかりません: {}", self.cfg.mv_dir), Instant::now()));
+                                } else {
+                                    self.lib.message = format!("動画が {} 本見つかりました", self.lib.files.len());
+                                    self.rebuild_library();
+                                }
                             }
                         }
                     }
@@ -975,7 +1152,12 @@ impl App {
                         if let Some(p) = first {
                             self.cfg.generic_dir = p.to_string_lossy().into_owned();
                             self.cfg.save();
-                            self.notice("汎用素材のフォルダを変えました。「適用して起動し直す」で反映します");
+                            self.refresh_counts();
+                            if self.generic_count == 0 {
+                                self.error = Some((format!("このフォルダに動画が見つかりません: {}(MV がないときは黒になります)", self.cfg.generic_dir), Instant::now()));
+                            } else {
+                                self.notice(format!("汎用素材のフォルダを変えました(動画 {} 本)。「適用して起動し直す」で反映します", self.generic_count));
+                            }
                         }
                     }
                     "set" => {
@@ -1068,6 +1250,10 @@ impl App {
             keyboard::listen().map(Msg::Key),
             window::events().map(|(_, e)| Msg::Win(e)),
             window::close_requests().map(|_| Msg::CloseRequested),
+            iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Msg::DragEnd),
+                _ => None,
+            }),
         ])
     }
 }

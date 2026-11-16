@@ -1,7 +1,7 @@
 //! 本番用の照合: マイク(またはライン入力)から聴いて照合し、候補を標準出力に JSON で 1 行ずつ書く。
 //!
-//!   live <照合データ> --list-devices
-//!   live <照合データ> [--device <番号 または 名前の一部>] [--channel 1|2|mean] [--method A|AB|ABC]
+//!   live --list-devices [--json]
+//!   live <照合データ> [--device <名前(一致しなければ名前の一部)または 番号>] [--channel 1|2|mean] [--method A|AB|ABC]
 //!   live <照合データ> --simulate <テスト音声.wav> [--limit 秒]   # マイクの代わりに wav を実時間で流す(音は出さない)
 //!
 //! <照合データ> は build_library の出力フォルダ(songs.json と fingerprints.bin がある)。
@@ -338,9 +338,21 @@ fn input_devices(host: &cpal::Host) -> Vec<cpal::Device> {
     host.input_devices().map(|it| it.collect()).unwrap_or_default()
 }
 
-fn list_devices() {
+/// --json: 1 行に 1 つ {"index","name","default"}(UI・起動スクリプトが読む用)
+fn list_devices(json: bool) {
     let host = cpal::default_host();
     let def = host.default_input_device().map(|d| dev_name(&d));
+    if json {
+        for (i, d) in input_devices(&host).iter().enumerate() {
+            let name = dev_name(d);
+            println!(
+                "{{\"index\": {i}, \"name\": {}, \"default\": {}}}",
+                common::json_str(&name),
+                Some(&name) == def.as_ref()
+            );
+        }
+        return;
+    }
     println!("ホスト: {:?}", host.id());
     for (i, d) in input_devices(&host).iter().enumerate() {
         let name = dev_name(d);
@@ -387,14 +399,31 @@ fn find_device(spec: Option<&str>, prev_name: Option<&str>, fallback_default: bo
     match spec {
         None => host.default_input_device().ok_or_else(|| "既定の入力デバイスがない".to_string()),
         Some(s) => {
+            // 見つからないときは待たずに既定の入力に落とす(何もない番号・名前で黙って無音にならないように。009)
+            let fallback_now = |e: String| -> Result<cpal::Device, String> {
+                match host.default_input_device() {
+                    Some(d) => {
+                        log(&format!("警告: {e}。既定の入力 {} を使う", dev_name(&d)));
+                        Ok(d)
+                    }
+                    None => Err(e),
+                }
+            };
             if let Ok(i) = s.parse::<usize>() {
                 return match devs.get(i) {
                     Some(d) => Ok(d.clone()),
-                    None => fallback(format!("デバイス {i} はない(--list-devices で確かめる)")),
+                    None => fallback_now(format!("デバイス {i} はない(--list-devices で確かめる)")),
                 };
+            }
+            // 名前がそのまま一致するものを先に探す
+            if let Some(i) = names.iter().position(|n| n == s) {
+                return Ok(devs[i].clone());
             }
             let hits: Vec<usize> =
                 (0..names.len()).filter(|&i| names[i].to_lowercase().contains(&s.to_lowercase())).collect();
+            if hits.is_empty() {
+                return fallback_now(format!("入力デバイス '{s}' が見つからない"));
+            }
             if hits.len() != 1 {
                 let l: Vec<String> = hits.iter().map(|&i| format!("{i}: {}", names[i])).collect();
                 return fallback(format!("'{s}' に当たる入力デバイスが {} 個: {l:?}。番号で指定してください", hits.len()));
@@ -684,14 +713,14 @@ fn find_library(p: &Path) -> PathBuf {
 }
 
 fn main() {
-    let args = common::Args::parse(&["list-devices", "debug"]);
+    let args = common::Args::parse(&["list-devices", "debug", "json"]);
     if args.flag("list-devices") {
-        list_devices();
+        list_devices(args.flag("json"));
         return;
     }
     if args.pos.is_empty() {
         eprintln!(
-            "使い方: live <照合データ> [--list-devices] [--device 番号|名前の一部] [--channel 1|2|mean] [--method A|AB|ABC]\n\
+            "使い方: live <照合データ> [--list-devices [--json]] [--device 名前|番号] [--channel 1|2|mean] [--method A|AB|ABC]\n\
              \x20         [--simulate wav] [--limit 秒] [--duration 秒] [--chunk 0.5] [--max-lag 1.5] [--stall-sec 2]\n\
              \x20         [--fallback-after 10] [--stat-every 10]"
         );
@@ -738,7 +767,12 @@ fn main() {
         log(&format!("警告: MV のファイルが見つからない曲がある(照合データを作り直す): {missing:?}"));
     }
     let o = Opts {
-        device: args.get("device").map(|s| s.to_string()),
+        // 環境変数 MATCHER_DEVICE でも渡せる(.cmd を経由しても名前の文字が崩れないように)
+        device: args
+            .get("device")
+            .map(|s| s.to_string())
+            .or_else(|| std::env::var("MATCHER_DEVICE").ok())
+            .filter(|s| !s.trim().is_empty()),
         channel,
         max_lag: args.f64_or("max-lag", 1.5),
         stall_sec: args.f64_or("stall-sec", 2.0),

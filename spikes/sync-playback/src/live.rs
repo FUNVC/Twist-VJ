@@ -270,6 +270,22 @@ impl Clip {
     }
 }
 
+/// フォルダの下(深さ 8 まで)の動画を集める
+fn walk_videos(d: &std::path::Path, depth: usize, out: &mut Vec<PathBuf>) {
+    const EXT: [&str; 6] = ["mp4", "mkv", "mov", "webm", "avi", "m4v"];
+    let Ok(rd) = std::fs::read_dir(d) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if depth < 8 {
+                walk_videos(&p, depth + 1, out);
+            }
+        } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| EXT.contains(&x.to_ascii_lowercase().as_str())) {
+            out.push(p);
+        }
+    }
+}
+
 /// 汎用素材:フォルダの動画を名前順に流す(005 の動き)
 struct Folder {
     files: Vec<PathBuf>,
@@ -281,7 +297,11 @@ struct Folder {
 
 impl Folder {
     fn new(dir: Option<&PathBuf>) -> Folder {
-        let mut files: Vec<PathBuf> = dir.and_then(|d| crate::data::find_videos(d).ok()).map(|m| m.into_values().collect()).unwrap_or_default();
+        // 下の階層まで探す(009)。動画でないファイルは無視する
+        let mut files: Vec<PathBuf> = Vec::new();
+        if let Some(d) = dir {
+            walk_videos(d, 0, &mut files);
+        }
         files.sort();
         Folder { files, idx: 0, clip: None, fails: 0, retry_at: 0.0 }
     }

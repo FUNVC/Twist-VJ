@@ -357,7 +357,8 @@ impl Supervisor {
         let data = crate::config::data_dir();
         // 照合の側の起動コマンドは .cmd に書く(空白や日本語を含むパスの引用符が崩れないように)
         let cmd_path = data.join("run_matcher.cmd");
-        let mut dev = if o.device.trim().is_empty() { String::new() } else { format!(" --device \"{}\"", o.device.trim()) };
+        // 音声入力は名前で、環境変数 MATCHER_DEVICE で渡す(.cmd に書くと日本語や記号が崩れることがある)
+        let mut dev = String::new();
         // 確かめるとき用(例:--simulate <wav>)
         if let Ok(extra) = std::env::var("ENGINE_MATCHER_ARGS") {
             dev = format!(" {extra}");
@@ -385,6 +386,11 @@ impl Supervisor {
             cmd.arg("--window");
         }
         cmd.env("FFMPEG", &o.ffmpeg);
+        if o.device.trim().is_empty() {
+            cmd.env_remove("MATCHER_DEVICE");
+        } else {
+            cmd.env("MATCHER_DEVICE", o.device.trim());
+        }
         cmd.stdin(Stdio::null()).stdout(Stdio::null());
         match std::fs::File::create(self.log_path()) {
             Ok(f) => cmd.stderr(f),
