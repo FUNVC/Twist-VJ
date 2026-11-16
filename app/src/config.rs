@@ -118,11 +118,13 @@ pub struct Clip {
     #[serde(rename = "loop")]
     pub looped: bool,
     pub speed: f32,
+    /// 012:拍ごとの切り替えに入れるか(on のものを並び順に切り替える)
+    pub on: bool,
 }
 
 impl Default for Clip {
     fn default() -> Self {
-        Self { file: String::new(), looped: true, speed: 1.0 }
+        Self { file: String::new(), looped: true, speed: 1.0, on: false }
     }
 }
 
@@ -138,6 +140,30 @@ pub struct SetLayer {
     pub clips: Vec<Clip>,
     /// 最後に起動したクリップ(エンジンを起動し直したときに入れ直す)
     pub playing: Option<usize>,
+    /// 012:切り替えの速さ(1 / 2 / 4 / 8 拍)
+    pub step_beats: u32,
+}
+
+pub const STEP_CHOICES: [u32; 4] = [1, 2, 4, 8];
+
+impl SetLayer {
+    /// on のクリップの番号(並び順)
+    pub fn on_indices(&self) -> Vec<usize> {
+        self.clips.iter().enumerate().filter(|(_, c)| c.on).map(|(i, _)| i).collect()
+    }
+
+    pub fn step(&self) -> u32 {
+        if STEP_CHOICES.contains(&self.step_beats) { self.step_beats } else { 1 }
+    }
+
+    /// 012 より前のセット:on がなく、最後に起動したクリップがあれば、それを on にする
+    pub fn migrate(&mut self) {
+        if !self.clips.iter().any(|c| c.on) {
+            if let Some(c) = self.playing.and_then(|i| self.clips.get_mut(i)) {
+                c.on = true;
+            }
+        }
+    }
 }
 
 impl Default for SetLayer {
@@ -151,6 +177,7 @@ impl Default for SetLayer {
             blend: "normal".into(),
             clips: vec![],
             playing: None,
+            step_beats: 1,
         }
     }
 }
@@ -184,7 +211,11 @@ pub fn sets_dir() -> PathBuf {
 impl SetFile {
     pub fn load(p: &Path) -> Option<Self> {
         let s = std::fs::read_to_string(p).ok()?;
-        serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()
+        let mut f: Self = serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()?;
+        for l in &mut f.layers {
+            l.migrate();
+        }
+        Some(f)
     }
     pub fn save(&self, p: &Path) -> std::io::Result<()> {
         let s = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;

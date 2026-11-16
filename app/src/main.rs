@@ -1,6 +1,7 @@
 //! 本体(操作画面)。エンジンは別プロセスで、制御プロトコル(docs/architecture/control-protocol.md)でつなぐ。
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
+mod beat;
 mod bg;
 mod config;
 mod engine;
@@ -27,6 +28,8 @@ use std::time::Instant;
 pub struct Args {
     pub fake: bool,
     pub fake_state: String,
+    /// 012:偽のエンジンのテンポ(auto / hold / manual / none = テンポを出さない古いエンジン)
+    pub fake_tempo: String,
     pub screenshot: Option<PathBuf>,
     pub exit_after: Option<f64>,
     pub bin_dir: Option<PathBuf>,
@@ -47,6 +50,8 @@ pub struct Args {
     pub scale: f32,
     /// 確かめる用:閉じるときの確認の帯を出した状態で始める
     pub show_close_bar: bool,
+    /// 012:確かめる用。テンポの補正の帯を開いた状態で始める
+    pub tempo_open: bool,
     /// 確かめる用:ホバー中のクリップ・メニューを開いたクリップ(レイヤーID:番号)
     pub hover_clip: Option<(String, usize)>,
     pub clip_menu: Option<(String, usize)>,
@@ -56,6 +61,8 @@ pub struct Args {
     pub no_pace: bool,
     /// 011:確かめる用。2 秒ごとにクリップの起動と不透明度の変更を交互に行い、反応を測る
     pub test_ops: bool,
+    /// 012:確かめる用。タップ・補正・on/off・切り替えの速さを順に試す
+    pub test_tempo: bool,
 }
 
 const USAGE: &str = "使い方: app.exe [オプション]
@@ -71,15 +78,18 @@ const USAGE: &str = "使い方: app.exe [オプション]
 確かめる用:
   --fake-engine           偽のエンジンにつなぐ(設定を保存しない)
   --fake-state <状態>     偽のエンジンの状態(locked など)
+  --fake-tempo <種類>     偽のエンジンのテンポ(auto / hold / manual / none = 拍の切り替えを知らないエンジン)
   --screenshot <png>      画面を写して終わる(--shot-after 秒 で待つ時間)
   --exit-after <秒>       この秒数で終わる
   --scale <倍率>          表示倍率を掛ける(1.25・1.5 など)
   --show-close-bar        閉じるときの確認の帯を出した状態で始める
+  --tempo-open            テンポの補正の帯を開いた状態で始める(狭い画面のとき)
   --hover-clip <ID:番号>  そのクリップにホバーしている状態で始める(--clip-menu <ID:番号> で右クリックのメニュー)
   --stop-engine-on-exit   終わるときにエンジンも止める
   --perf-log <ファイル>   操作画面の計測(描画の回数など)を 10 秒ごとに書く
   --no-pace               描き直しを減らす工夫を切る(比べる用)
   --test-ops              2 秒ごとにクリップの起動と不透明度の変更を交互に行う(反応を測る用)
+  --test-tempo            タップ・BPM の補正・スロットの on/off・切り替えの速さを順に試す(10 秒後から約 30 秒)
   --help                  これを出して終わる
 環境変数:
   APP_DATA_DIR            設定とデータの置き場所(既定は %LOCALAPPDATA%\\vj-preview)
@@ -141,6 +151,7 @@ fn parse_args() -> Args {
             "--help" | "-h" | "/?" | "-?" => print_and_exit(USAGE, 0),
             "--fake-engine" => a.fake = true,
             "--fake-state" => a.fake_state = next(&mut i).unwrap_or_default(),
+            "--fake-tempo" => a.fake_tempo = next(&mut i).unwrap_or_default(),
             "--screenshot" => a.screenshot = next(&mut i).map(PathBuf::from),
             "--exit-after" => a.exit_after = next(&mut i).and_then(|s| s.parse().ok()),
             "--bin-dir" => a.bin_dir = next(&mut i).map(PathBuf::from),
@@ -156,11 +167,13 @@ fn parse_args() -> Args {
             "--shot-after" => a.shot_after = next(&mut i).and_then(|s| s.parse().ok()),
             "--scale" => a.scale = next(&mut i).and_then(|s| s.parse().ok()).filter(|x: &f32| *x > 0.0).unwrap_or(1.0),
             "--show-close-bar" => a.show_close_bar = true,
+            "--tempo-open" => a.tempo_open = true,
             "--hover-clip" => a.hover_clip = next(&mut i).as_deref().and_then(parse_clip_ref),
             "--clip-menu" => a.clip_menu = next(&mut i).as_deref().and_then(parse_clip_ref),
             "--perf-log" => a.perf_log = next(&mut i).map(PathBuf::from),
             "--no-pace" => a.no_pace = true,
             "--test-ops" => a.test_ops = true,
+            "--test-tempo" => a.test_tempo = true,
             "--size" => {
                 if let Some(s) = next(&mut i) {
                     if let Some((w, h)) = s.split_once('x') {
@@ -260,6 +273,14 @@ pub enum Msg {
     SetMode(String),
     Confirm,
     Reject,
+    // 012:マスターテンポ
+    Tap,
+    BpmAdjust(f64),
+    TempoScale(f64),
+    BeatResync,
+    TempoAuto,
+    /// 補正のボタンの帯(狭い画面のとき)を開く・閉じる
+    ToggleTempoPanel,
     // 画面
     ToggleSettings,
     ToggleLibrary,
@@ -281,6 +302,10 @@ pub enum Msg {
     UnhoverLayer(String),
     UnhoverClip(String, usize),
     Trigger(String, usize),
+    /// 012:スロットの on/off
+    ToggleSlot(String, usize),
+    /// 012:切り替えの速さ(拍)
+    StepBeats(String, u32),
     StopLayer(String),
     Opacity(String, f32),
     OpacityReset(String),
@@ -325,6 +350,8 @@ pub struct App {
     pub error: Option<(String, Instant)>,
     pub notice: Option<(String, Instant)>,
     pub settings_open: bool,
+    /// 012:補正のボタンの帯を開いている(狭い画面のとき)
+    pub tempo_open: bool,
     pub devices: Vec<tools::Device>,
     /// 一覧を取れたか(取れなかったときは理由)
     pub devices_state: Option<Result<(), String>>,
@@ -369,6 +396,8 @@ pub struct App {
     pub lat_opacity: Vec<f64>,
     pub test_ops_at: Instant,
     pub test_n: u32,
+    /// 012:--test-tempo の進み
+    pub test_tempo_step: usize,
     pub closing: bool,
     pub started: Instant,
     pub shot_requested: bool,
@@ -399,6 +428,8 @@ impl App {
         }
         let now = Instant::now();
         let args_show_close = args.show_close_bar;
+        let fake_fresh = args.fake;
+        let args_tempo_open = args.tempo_open;
         let args_hover = args.hover_clip.clone();
         let args_menu = args.clip_menu.clone();
         let mut app = App {
@@ -410,13 +441,15 @@ impl App {
             set_path,
             dirty: false,
             conn: Conn::Connecting,
-            engine_fresh: false,
+            // 偽のエンジンは起動したばかりなので、セットの中身(流していたもの・on のスロット)を入れる
+            engine_fresh: fake_fresh,
             need_sync: false,
             displays: vec![],
             st: None,
             st_at: now,
             error: None,
             notice: None,
+            tempo_open: args_tempo_open,
             devices: vec![],
             devices_state: None,
             input_log: None,
@@ -448,6 +481,7 @@ impl App {
             lat_opacity: vec![],
             test_ops_at: now,
             test_n: 0,
+            test_tempo_step: 0,
             closing: args_show_close,
             started: now,
             shot_requested: false,
@@ -461,7 +495,7 @@ impl App {
         pace::set_preview_fps(app.cfg.preview_fps);
         app.refresh_missing();
         // エンジン
-        let fake_port = app.args.fake.then(|| fake::spawn(app.args.fake_state == "locked"));
+        let fake_port = app.args.fake.then(|| fake::spawn(app.args.fake_state == "locked", &app.args.fake_tempo));
         let mut opts = app.engine_opts();
         opts.fake_port = fake_port;
         engine::start(opts);
@@ -501,15 +535,54 @@ impl App {
             None => String::new(),
         };
         format!(
-            "{eng} / 反応 クリップ {} / 不透明度 {} / プレビュー 書き換え {}・テクスチャ作成 {} / 前面 {}・最小化 {}・操作中 {}",
+            "{eng} / 反応 クリップ {} / 不透明度 {} / プレビュー 書き換え {}・テクスチャ作成 {} / 拍の点滅の描き直し 計 {} / 前面 {}・最小化 {}・操作中 {}",
             med(&self.lat_clip),
             med(&self.lat_opacity),
             preview_gpu::UPLOADS.load(std::sync::atomic::Ordering::Relaxed),
             preview_gpu::TEXTURES.load(std::sync::atomic::Ordering::Relaxed),
+            beat::REQUESTS.load(std::sync::atomic::Ordering::Relaxed),
             pace::focused(),
             pace::minimized(),
             pace::active()
         )
+    }
+
+    /// 012:確かめる用(--test-tempo)。タップは時刻が大事なので別のスレッドから 0.5 秒おきに 4 回送る(= 120 BPM)。
+    /// ほかは時計で順に。手動レイヤーで、クリップが 2 つ以上あるものを使う
+    fn test_tempo(&mut self) {
+        const STEPS: [f64; 10] = [8.0, 14.0, 17.0, 20.0, 23.0, 26.0, 29.0, 32.0, 35.0, 38.0];
+        let el = self.started.elapsed().as_secs_f64();
+        let Some(&at) = STEPS.get(self.test_tempo_step) else { return };
+        pace::input();
+        if el < at || !self.connected() {
+            return;
+        }
+        let n = self.test_tempo_step;
+        self.test_tempo_step += 1;
+        let layer = self.set.layers.iter().find(|l| l.id != "auto" && l.clips.len() >= 2).map(|l| l.id.clone()).unwrap_or_default();
+        let msg = match n {
+            0 => {
+                std::thread::spawn(|| {
+                    for _ in 0..4 {
+                        engine::send(cmd::tap());
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                });
+                eprintln!("試す: タップ 4 回(0.5 秒おき)");
+                return;
+            }
+            1 => Msg::BpmAdjust(1.0),
+            2 => Msg::TempoAuto,
+            3 => Msg::TempoScale(2.0),
+            4 => Msg::TempoScale(0.5),
+            5 => Msg::BeatResync,
+            6 => Msg::ToggleSlot(layer.clone(), 0),
+            7 => Msg::StepBeats(layer.clone(), 2),
+            8 => Msg::Trigger(layer.clone(), 1),
+            _ => Msg::StopLayer(layer.clone()),
+        };
+        eprintln!("試す: {msg:?}");
+        let _ = self.handle(msg);
     }
 
     /// 011:確かめる用の操作(クリップの起動と不透明度を交互に)。操作中として扱う
@@ -523,6 +596,23 @@ impl App {
         } else {
             let v = if (n / 2) % 2 == 0 { 0.3 } else { 0.6 };
             let _ = self.handle(Msg::Opacity(l, v));
+        }
+    }
+
+    /// 012:切り替えの番号・テンポの出どころの変化を書く(確かめる用)
+    fn log_sequence(&self, s: &State) {
+        let prev = self.st.as_ref();
+        for l in &s.layers {
+            let Some(q) = &l.sequence else { continue };
+            let old = prev.and_then(|p| p.layers.iter().find(|x| x.id == l.id)).and_then(|x| x.sequence.as_ref()).map(|x| (x.index(), x.files.len()));
+            if old != Some((q.index(), q.files.len())) {
+                let beat = s.tempo.as_ref().map(|t| format!("拍 {} + {:.2}・{:.1} BPM", t.beat_count as i64, t.beat_phase, t.bpm)).unwrap_or_default();
+                eprintln!("切り替え: {} → {}/{}({})step {} / {}", l.id, q.index() + 1, q.files.len(), file_stem(l.file.as_deref().unwrap_or("")), q.step_beats, beat);
+            }
+        }
+        let src = |x: Option<&State>| x.and_then(|s| s.tempo.as_ref()).map(|t| (t.source.clone(), (t.bpm * 10.0).round() as i64, t.scale.map(|k| (k * 100.0).round() as i64)));
+        if src(prev) != src(Some(s)) {
+            eprintln!("テンポ: {:?} → {:?}({:?})", src(prev), src(Some(s)), s.tempo.as_ref().map(|t| (t.bpm, t.detected_bpm, t.detected_conf)));
         }
     }
 
@@ -803,6 +893,7 @@ impl App {
                     blend: l.blend.clone(),
                     clips: vec![],
                     playing: None,
+                    step_beats: 1,
                 });
                 changed = true;
             }
@@ -851,13 +942,14 @@ impl App {
             for (idx, l) in self.set.layers.iter().enumerate() {
                 engine::send(cmd::move_layer(&l.id, idx));
             }
-            // 流していたクリップを入れ直す(汎用素材の行にクリップがなければ、エンジンのフォルダ順送りのまま)
-            for l in &self.set.layers {
-                if l.id == "auto" {
-                    continue;
-                }
-                if let Some(c) = l.playing.and_then(|i| l.clips.get(i)) {
-                    engine::send(cmd::trigger_clip(&l.id, &c.file, c.looped, c.speed));
+            // 流していたクリップ・on のスロットを入れ直す(汎用素材の行にクリップがなければ、エンジンのフォルダ順送りのまま)
+            let ids: Vec<String> = self.set.layers.iter().filter(|l| l.id != "auto").map(|l| l.id.clone()).collect();
+            for id in ids {
+                let on = self.set_layer(&id).map(|l| l.on_indices().len()).unwrap_or(0);
+                if on > 0 {
+                    self.apply_slots(&id, 0, false);
+                } else if let Some(c) = self.set_layer(&id).and_then(|l| l.playing.and_then(|i| l.clips.get(i))) {
+                    engine::send(cmd::trigger_clip(&id, &c.file, c.looped, c.speed));
                 }
             }
             engine::send(cmd::set_latency(self.cfg.latency_ms));
@@ -896,11 +988,52 @@ impl App {
 
     fn trigger(&mut self, layer: &str, idx: usize) {
         let Some(c) = self.set_layer(layer).and_then(|l| l.clips.get(idx)).cloned() else { return };
+        // 押した瞬間に出す(trigger_clip は切り替えもやめる)。そのスロットだけを on にする
         engine::send(cmd::trigger_clip(layer, &c.file, c.looped, c.speed));
         self.pending_trigger = Some((layer.to_string(), norm(&c.file), Instant::now()));
         self.flash = Some((layer.to_string(), idx, Instant::now()));
         if let Some(l) = self.set_layer_mut(layer) {
             l.playing = Some(idx);
+            for (j, c) in l.clips.iter_mut().enumerate() {
+                c.on = j == idx;
+            }
+        }
+        self.mark_dirty();
+    }
+
+    /// 012:エンジンが拍ごとの切り替え(v1.1)を知っているか。state に tempo があれば知っている
+    pub fn engine_sequences(&self) -> bool {
+        self.st.as_ref().is_some_and(|s| s.tempo.is_some())
+    }
+
+    /// 012:on のスロットをエンジンに送る。`before` は変える前の on の数。
+    /// 0 個 → 停止。0 個から 1 個 → すぐ出す(trigger_clip)。それ以外 → set_sequence
+    /// (残るものを最初からやり直さない)。古いエンジンでは 2 個以上でも最初の 1 つを出す
+    fn apply_slots(&mut self, layer: &str, before: usize, warn: bool) {
+        let Some(l) = self.set_layer(layer) else { return };
+        let on = l.on_indices();
+        let items: Vec<(String, bool, f32, bool)> = on.iter().map(|&i| &l.clips[i]).map(|c| (c.file.clone(), c.looped, c.speed, config::is_image(&c.file))).collect();
+        let step = l.step();
+        let seq_ok = self.engine_sequences();
+        match items.len() {
+            0 => engine::send(cmd::stop_layer(layer)),
+            1 if before == 0 || !seq_ok => {
+                let (f, lp, sp, _) = &items[0];
+                engine::send(cmd::trigger_clip(layer, f, *lp, *sp));
+                self.pending_trigger = Some((layer.to_string(), norm(f), Instant::now()));
+            }
+            _ if seq_ok => engine::send(cmd::set_sequence(layer, &items, step)),
+            _ => {
+                let (f, lp, sp, _) = &items[0];
+                engine::send(cmd::trigger_clip(layer, f, *lp, *sp));
+                if warn {
+                    self.notice("このエンジンは拍ごとの切り替えに対応していません。on のうち最初の 1 つだけを出しています");
+                }
+            }
+        }
+        let playing = if on.len() == 1 { Some(on[0]) } else { None };
+        if let Some(l) = self.set_layer_mut(layer) {
+            l.playing = playing;
         }
         self.mark_dirty();
     }
@@ -1034,6 +1167,18 @@ impl App {
             }
             Msg::Confirm => engine::send(cmd::confirm()),
             Msg::Reject => engine::send(cmd::reject()),
+            Msg::Tap => {
+                self.key_flash = Some(("T", Instant::now()));
+                engine::send(cmd::tap());
+            }
+            Msg::BpmAdjust(d) => engine::send(cmd::bpm_adjust(d)),
+            Msg::TempoScale(f) => engine::send(cmd::tempo_scale(f)),
+            Msg::BeatResync => {
+                self.key_flash = Some(("beat", Instant::now()));
+                engine::send(cmd::beat_resync());
+            }
+            Msg::TempoAuto => engine::send(cmd::tempo_auto()),
+            Msg::ToggleTempoPanel => self.tempo_open = !self.tempo_open,
             Msg::ToggleSettings => {
                 self.settings_open = !self.settings_open;
                 if self.settings_open && !self.args.fake {
@@ -1105,11 +1250,31 @@ impl App {
             }
             Msg::ClipMenu(m) => self.clip_menu = m,
             Msg::Trigger(l, i) => self.trigger(&l, i),
+            Msg::ToggleSlot(l, i) => {
+                let before = self.set_layer(&l).map(|x| x.on_indices().len()).unwrap_or(0);
+                let Some(c) = self.set_layer_mut(&l).and_then(|x| x.clips.get_mut(i)) else { return Task::none() };
+                c.on = !c.on;
+                self.key_flash = Some(("O", Instant::now()));
+                self.apply_slots(&l, before, true);
+            }
+            Msg::StepBeats(l, n) => {
+                let Some(s) = self.set_layer_mut(&l) else { return Task::none() };
+                s.step_beats = n;
+                let on = s.on_indices().len();
+                self.mark_dirty();
+                if on >= 2 && self.engine_sequences() {
+                    self.apply_slots(&l, on, false);
+                }
+            }
             Msg::StopLayer(l) => {
                 self.key_flash = Some(("S", Instant::now()));
                 engine::send(cmd::stop_layer(&l));
                 if let Some(s) = self.set_layer_mut(&l) {
                     s.playing = None;
+                    // 012:停止はすべて off
+                    for c in &mut s.clips {
+                        c.on = false;
+                    }
                 }
                 self.mark_dirty();
             }
@@ -1187,9 +1352,15 @@ impl App {
                 // 再生中のクリップを外したら、そのレイヤーは空にする
                 let live = self.layer_state(&l).and_then(|x| x.file.as_deref()).map(norm);
                 let mut stop = false;
+                let mut resend = None;
                 if let Some(s) = self.set_layer_mut(&l) {
                     if i < s.clips.len() {
+                        let before = s.on_indices().len();
                         let c = s.clips.remove(i);
+                        // 012:on のスロットを外したら、残りの on で切り替えを送り直す
+                        if c.on && before >= 2 {
+                            resend = Some(before);
+                        }
                         stop = s.playing == Some(i) || live.as_deref() == Some(norm(&c.file).as_str());
                         s.playing = match s.playing {
                             Some(p) if p == i => None,
@@ -1201,7 +1372,9 @@ impl App {
                         }
                     }
                 }
-                if stop {
+                if let Some(before) = resend {
+                    self.apply_slots(&l, before, false);
+                } else if stop {
                     engine::send(cmd::stop_layer(&l));
                 }
                 self.hover_clip = None;
@@ -1209,8 +1382,19 @@ impl App {
                 self.mark_dirty();
             }
             Msg::ToggleClipLoop(l, i) => {
-                if let Some(c) = self.set_layer_mut(&l).and_then(|s| s.clips.get_mut(i)) {
-                    c.looped = !c.looped;
+                let mut resend = None;
+                if let Some(s) = self.set_layer_mut(&l) {
+                    let on = s.on_indices().len();
+                    if let Some(c) = s.clips.get_mut(i) {
+                        c.looped = !c.looped;
+                        // 012:切り替え中のスロットなら、ループの指定を送り直す
+                        if c.on && on >= 2 {
+                            resend = Some(on);
+                        }
+                    }
+                }
+                if let Some(before) = resend.filter(|_| self.engine_sequences()) {
+                    self.apply_slots(&l, before, false);
                 }
                 self.clip_menu = None;
                 self.mark_dirty();
@@ -1258,6 +1442,9 @@ impl App {
                 self.now = Instant::now();
                 self.poll();
                 self.perf = perf::snapshot(|| self.perf_extra());
+                if self.args.test_tempo {
+                    self.test_tempo();
+                }
                 if self.args.test_ops && self.connected() && self.test_ops_at.elapsed().as_secs_f64() >= 2.0 {
                     self.test_ops_at = Instant::now();
                     self.test_op();
@@ -1295,6 +1482,7 @@ impl App {
                 }
                 if c != Conn::Connected {
                     self.st = None;
+                    beat::clear();
                 }
                 if let Conn::Exited(m) | Conn::Failed(m) = &c {
                     self.error = Some((m.clone(), Instant::now()));
@@ -1316,6 +1504,10 @@ impl App {
                 Incoming::State(s) => {
                     let first_file = s.mat.file.clone();
                     self.measure_reaction(&s);
+                    // 012:確かめる用(--perf-log のとき):切り替えの番号が変わったら標準エラーに書く
+                    if self.args.perf_log.is_some() {
+                        self.log_sequence(&s);
+                    }
                     self.st = Some(*s);
                     self.st_at = Instant::now();
                     if self.need_sync {
@@ -1474,6 +1666,9 @@ impl App {
             Key::Named(Named::Space) if !repeat => self.hover_clip.clone().map(|(l, i)| Msg::Trigger(l, i)),
             Key::Character(c) => match c.to_lowercase().as_str() {
                 "s" if modifiers.control() => Some(Msg::SaveSet),
+                // 012:タップ(押した時刻を 1 拍として数える)。ホバー中のクリップの on/off
+                "t" if !repeat => Some(Msg::Tap),
+                "o" if !repeat => self.hover_clip.clone().map(|(l, i)| Msg::ToggleSlot(l, i)),
                 "r" if !repeat => Some(Msg::Relock),
                 "[" | "{" => Some(Msg::Nudge(if fine { -1 } else { -10 })),
                 "]" | "}" => Some(Msg::Nudge(if fine { 1 } else { 10 })),
@@ -1525,7 +1720,7 @@ impl App {
 
 /// 画面写真用:クリップがそれらしく並んだセット
 fn demo_set(set: &mut SetFile) {
-    let mk = |n: &str| Clip { file: format!("C:\\v\\{n}.mp4"), looped: true, speed: 1.0 };
+    let mk = |n: &str| Clip { file: format!("C:\\v\\{n}.mp4"), looped: true, speed: 1.0, on: false };
     *set = SetFile {
         name: "金曜クラブ".into(),
         layers: vec![
@@ -1534,7 +1729,8 @@ fn demo_set(set: &mut SetFile) {
                 name: "汎用素材".into(),
                 color: 1,
                 link: "when_no_match".into(),
-                clips: ["water_loop_03", "wave_slow", "ink_bloom", "rain_glass", "bubbles_up"].iter().map(|n| mk(n)).collect(),
+                clips: ["water_loop_03", "wave_slow", "ink_bloom", "rain_glass", "bubbles_up"].iter().enumerate().map(|(i, n)| Clip { on: matches!(i, 0 | 2 | 3), ..mk(n) }).collect(),
+                step_beats: 2,
                 ..Default::default()
             },
             SetLayer { id: "auto".into(), name: "自動(MV)".into(), color: 0, ..Default::default() },
@@ -1542,7 +1738,7 @@ fn demo_set(set: &mut SetFile) {
                 id: "logo".into(),
                 name: "ロゴ".into(),
                 color: 2,
-                clips: ["logo_white", "logo_outline", "logo_glitch"].iter().map(|n| mk(n)).chain([Clip { file: "C:\\v\\logo_still.png".into(), looped: true, speed: 1.0 }]).collect(),
+                clips: ["logo_white", "logo_outline", "logo_glitch"].iter().map(|n| mk(n)).chain([Clip { file: "C:\\v\\logo_still.png".into(), looped: true, speed: 1.0, on: true }]).collect(),
                 ..Default::default()
             },
         ],

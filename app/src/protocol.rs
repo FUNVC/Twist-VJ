@@ -110,7 +110,57 @@ pub struct Layer {
     pub file: Option<String>,
     pub pos: Option<f64>,
     pub duration: Option<f64>,
+    /// v1.1:拍ごとの切り替え。使っていないレイヤーでは null
+    #[serde(deserialize_with = "lenient")]
+    pub sequence: Option<Sequence>,
 }
+
+/// v1.1:形が違う項目があっても state 全体を捨てないよう、読めなければ None にする
+fn lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let v = Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
+}
+
+/// v1.1:レイヤーの切り替え(数は整数のはずだが、小数で来ても読めるよう f64 で受ける)
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Sequence {
+    pub files: Vec<String>,
+    /// いま出しているもの(files の番号)
+    pub index: f64,
+    pub step_beats: f64,
+}
+
+impl Sequence {
+    pub fn index(&self) -> usize {
+        self.index.max(0.0) as usize
+    }
+}
+
+/// v1.1:マスターテンポ
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Tempo {
+    pub bpm: f64,
+    /// auto / hold / manual
+    pub source: String,
+    /// 起動からの拍の通し番号
+    pub beat_count: f64,
+    /// いまの拍の中での位置(0〜1)
+    pub beat_phase: f64,
+    pub detected_bpm: Option<f64>,
+    pub detected_conf: Option<f64>,
+    /// 約束にない追加の項目(B のエンジンが出す):いまの倍率(tempo_scale の結果)。なければ 1 とみなす
+    pub scale: Option<f64>,
+}
+
+/// 解析の確信度がこれより低ければ「低い」と出す(エンジンが使わない値の目安。約束には閾値がないので仮)
+pub const TEMPO_CONF_LOW: f64 = 0.4;
+pub const TEMPO_CONF_HIGH: f64 = 0.7;
 
 impl Default for Layer {
     fn default() -> Self {
@@ -125,6 +175,7 @@ impl Default for Layer {
             file: None,
             pos: None,
             duration: None,
+            sequence: None,
         }
     }
 }
@@ -138,6 +189,9 @@ pub struct State {
     pub matcher: Matcher,
     pub output: Output,
     pub layers: Vec<Layer>,
+    /// v1.1:マスターテンポ(古いエンジンにはない)
+    #[serde(deserialize_with = "lenient")]
+    pub tempo: Option<Tempo>,
 }
 
 fn r(v: Option<f64>, step: f64) -> String {
@@ -175,7 +229,24 @@ pub fn view_keys(s: &State) -> (String, String) {
         s.output.fullscreen,
         s.output.load(),
     );
+    // v1.1:テンポの出どころと確信度の段階はすぐ渡す。拍の点滅は state を待たずに手元で進める(beat.rs)
+    match &s.tempo {
+        Some(t) => {
+            let conf = match t.detected_conf {
+                None => 0,
+                Some(c) if c < TEMPO_CONF_LOW => 1,
+                Some(c) if c < TEMPO_CONF_HIGH => 2,
+                Some(_) => 3,
+            };
+            major.push_str(&format!("|T:{}:{}:{}", t.source, conf, r(t.scale, 0.01)));
+        }
+        None => major.push_str("|T-"),
+    }
     for l in &s.layers {
+        // 切り替えの番号が進んだら、いま出しているスロットの表示をすぐ変える
+        if let Some(q) = &l.sequence {
+            major.push_str(&format!("|Q{}:{}:{}", q.files.len(), q.index(), q.step_beats));
+        }
         let lf = if l.link_factor <= 0.0 { 0 } else if l.link_factor < 0.5 { 1 } else { 2 };
         major.push_str(&format!("|{}:{}:{}:{}:{}:{}:{}:{:?}", l.id, l.kind, l.name, (l.opacity * 100.0).round() as i32, l.blend, l.link, lf, l.file));
     }
@@ -195,6 +266,9 @@ pub fn view_keys(s: &State) -> (String, String) {
         r(o.late_frames_10s.map(|x| x as f64), 1.0),
         r(o.decode_stalls_10s.map(|x| x as f64), 1.0),
     );
+    if let Some(t) = &s.tempo {
+        minor.push_str(&format!("|{}|{}", r(Some(t.bpm), 0.1), r(t.detected_bpm, 0.1)));
+    }
     for l in &s.layers {
         // クリップの進み具合の棒(幅 140 程度)は 0.5 秒刻みで十分
         minor.push_str(&format!("|{}:{}", r(l.pos, 0.5), r(l.duration, 0.5)));
@@ -287,5 +361,29 @@ pub mod cmd {
     }
     pub fn reject() -> Value {
         json!({"cmd":"reject"})
+    }
+    // v1.1:マスターテンポと拍ごとの切り替え
+    pub fn tap() -> Value {
+        json!({"cmd":"tap"})
+    }
+    pub fn bpm_adjust(delta: f64) -> Value {
+        json!({"cmd":"bpm_adjust","delta":delta})
+    }
+    pub fn tempo_scale(factor: f64) -> Value {
+        json!({"cmd":"tempo_scale","factor":factor})
+    }
+    pub fn beat_resync() -> Value {
+        json!({"cmd":"beat_resync"})
+    }
+    pub fn tempo_auto() -> Value {
+        json!({"cmd":"tempo_auto"})
+    }
+    /// 項目は (ファイル, ループ, 速度, 画像か)。画像には loop・speed を付けない
+    pub fn set_sequence(layer: &str, items: &[(String, bool, f32, bool)], step_beats: u32) -> Value {
+        let items: Vec<Value> = items
+            .iter()
+            .map(|(f, looped, speed, img)| if *img { json!({"file":f}) } else { json!({"file":f,"loop":looped,"speed":speed}) })
+            .collect();
+        json!({"cmd":"set_sequence","layer":layer,"items":items,"step_beats":step_beats})
     }
 }

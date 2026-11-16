@@ -3,7 +3,7 @@ use crate::bg::Conn;
 use crate::tokens::{color as c, dim, text as ts};
 use crate::{file_stem, App, Msg};
 use iced::widget::{column, container, image, mouse_area, pick_list, row, scrollable, space, stack, text, text_input, tooltip};
-use ui_kit::widget::{self as w, BadgeState, BlendMode, Confidence, KeyState, LevelState, Orientation, Variant};
+use ui_kit::widget::{self as w, BadgeState, BlendMode, Confidence, KeyState, LevelState, Orientation, Tone, Variant};
 use iced::{border, Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Theme, Vector};
 
 pub const UI_FONT: Font = ui_kit::font::UI;
@@ -68,6 +68,30 @@ fn key_button<'a>(key: &'a str, label: &'a str, msg: Option<Msg>, emph: bool, fl
 
 fn small_button<'a>(label: impl text::IntoFragment<'a>, msg: Msg) -> El<'a> {
     w::button(label, Variant::Secondary).height(dim::SIZE_CONTROL_SM).padding([0, 10]).on_press(msg).into()
+}
+
+fn small_button_maybe<'a>(label: impl text::IntoFragment<'a>, msg: Option<Msg>, variant: Variant) -> El<'a> {
+    w::button(label, variant).height(dim::SIZE_CONTROL_SM).padding([0, 10]).on_press_maybe(msg).into()
+}
+
+/// 012:押した瞬間(mouse down)に効くキーつきボタン。タップ・拍の頭は離した時刻ではなく押した時刻が大事なので、
+/// iced のボタン(離したときに効く)を使わずに組む。見た目は Key Button にそろえる
+fn press_key<'a>(key: &'a str, label: &'a str, msg: Option<Msg>, flash: bool, h: f32) -> El<'a> {
+    let enabled = msg.is_some();
+    let st = if flash { KeyState::Pressed } else { KeyState::Normal };
+    let fg = if enabled { c::TEXT_PRIMARY } else { c::TEXT_DISABLED };
+    let mut inner = row![].spacing(dim::SPACING_8).align_y(Alignment::Center);
+    if !key.is_empty() {
+        inner = inner.push(w::keycap(key, st));
+    }
+    inner = inner.push(t(label, ts::LABEL, fg).font(BOLD));
+    let (bg, bd) = if flash { (c::ACCENT_MUTED, c::ACCENT_DEFAULT) } else if enabled { (c::BACKGROUND_RAISED, c::BORDER_DEFAULT) } else { (c::BACKGROUND_SURFACE, c::BORDER_SUBTLE) };
+    let b = container(inner).padding([0.0, dim::SPACING_12]).height(h).align_y(Alignment::Center).style(boxed(bg, bd, dim::RADIUS_ELEMENT));
+    let mut ma = mouse_area(b);
+    if let Some(m) = msg {
+        ma = ma.on_press(m).interaction(iced::mouse::Interaction::Pointer);
+    }
+    ma.into()
 }
 
 /// 2択・3択の切り替え。どの言葉も常に見せる
@@ -159,6 +183,9 @@ fn view_main(app: &App) -> El<'_> {
     main = main.push(scrollable(right).height(Length::Fill));
     let bottom: El = if app.closing { close_bar() } else { keyhints(app) };
     let mut body = column![top].spacing(0);
+    if let Some(b) = tempo_strip(app) {
+        body = body.push(b);
+    }
     if let Some(b) = alert_strip(app) {
         body = body.push(b);
     }
@@ -166,23 +193,30 @@ fn view_main(app: &App) -> El<'_> {
     container(body).width(Length::Fill).height(Length::Fill).style(boxed(c::BACKGROUND_APP, Color::TRANSPARENT, 0.0)).into()
 }
 
+/// 012:この幅より狭いとき、トップバーを詰める(1366 幅でも収まるように)
+const TOPBAR_COMPACT_WIDTH: f32 = 1700.0;
+/// 012:この幅以上なら、テンポの補正のボタンをトップバーに並べる(狭いときは「補正」で開く帯に入れる)
+const TEMPO_INLINE_WIDTH: f32 = 1880.0;
+
 fn topbar(app: &App) -> El<'_> {
-    let name = text_input("セット名", &app.set.name).on_input(Msg::SetName).size(ts::HEADING).font(BOLD).width(180).padding([2, 6]).style(|th: &Theme, st| {
+    let narrow = app.win_width < TOPBAR_COMPACT_WIDTH;
+    let name = text_input("セット名", &app.set.name).on_input(Msg::SetName).size(ts::HEADING).font(BOLD).width(if narrow { 130 } else { 180 }).padding([2, 6]).style(|th: &Theme, st| {
         let mut s = text_input::default(th, st);
         s.background = Background::Color(Color::TRANSPARENT);
         s.border = Border { color: Color::TRANSPARENT, width: 0.0, radius: 4.0.into() };
         s.value = c::TEXT_PRIMARY;
         s
     });
-    let saved = if app.dirty { t("● 未保存", ts::CAPTION, c::WARNING_DEFAULT) } else { t("保存済み", ts::CAPTION, c::TEXT_TERTIARY) };
+    // 012:狭いときは「保存済み」を出さない(未保存のときだけ出す)
+    let saved = if app.dirty { t("● 未保存", ts::CAPTION, c::WARNING_DEFAULT) } else { t(if narrow { "" } else { "保存済み" }, ts::CAPTION, c::TEXT_TERTIARY) };
     let (meter, out): (El, El) = match &app.st {
         Some(s) => {
             let o = &s.output;
-            let disp = o.display.map(|d| format!("ディスプレイ {}", d)).unwrap_or_else(|| "出力先なし".into());
+            let disp = o.display.map(|d| if narrow { format!("D{d}") } else { format!("ディスプレイ {}", d) }).unwrap_or_else(|| "出力先なし".into());
             let fps = o.fps.map(|f| format!("{:.0} fps", f)).unwrap_or_default();
             let ok = o.display.is_some() && o.width > 0;
             let badge = if ok {
-                container(mono(format!("● 出力中 {fps}"), ts::CAPTION, c::SUCCESS_DEFAULT)).padding([2, 6]).style(boxed(c::SUCCESS_MUTED, Color::TRANSPARENT, 4.0))
+                container(mono(if narrow { format!("● {fps}") } else { format!("● 出力中 {fps}") }, ts::CAPTION, c::SUCCESS_DEFAULT)).padding([2, 6]).style(boxed(c::SUCCESS_MUTED, Color::TRANSPARENT, 4.0))
             } else {
                 container(mono("✕ 出力なし", ts::CAPTION, c::DANGER_DEFAULT)).padding([2, 6]).style(boxed(c::DANGER_MUTED, Color::TRANSPARENT, 4.0))
             };
@@ -195,7 +229,7 @@ fn topbar(app: &App) -> El<'_> {
         None => (level_meter(None, true), t("出力: —", ts::CAPTION, c::TEXT_DISABLED).into()),
     };
     let (conn_label, conn_col) = match &app.conn {
-        Conn::Connected if app.st.is_some() => ("エンジン接続中", c::SUCCESS_DEFAULT),
+        Conn::Connected if app.st.is_some() => (if narrow { "接続中" } else { "エンジン接続中" }, c::SUCCESS_DEFAULT),
         Conn::Connected => ("エンジン応答待ち", c::WARNING_DEFAULT),
         Conn::Starting => ("エンジン起動中…", c::WARNING_DEFAULT),
         Conn::Connecting => ("エンジンへ接続中…", c::WARNING_DEFAULT),
@@ -205,13 +239,18 @@ fn topbar(app: &App) -> El<'_> {
     };
     let fake = if app.args.fake { t("偽のエンジン", ts::CAPTION, c::WARNING_DEFAULT) } else { t("", ts::CAPTION, c::TEXT_TERTIARY) };
     let (input_name, input_warn) = app.input_info();
-    let input = t(format!("入力: {}", ellipsize(&input_name, 34)), ts::CAPTION, if input_warn.is_some() { c::WARNING_DEFAULT } else { c::TEXT_SECONDARY });
+    let input_col = if input_warn.is_some() { c::WARNING_DEFAULT } else { c::TEXT_SECONDARY };
+    // 狭いときは入力の名前を出さない(困ったときは知らせの帯に出る。設定パネルにもある)
+    let input_chars = if app.win_width >= TEMPO_INLINE_WIDTH { 22 } else if !narrow { 34 } else if app.win_width >= 1500.0 { 16 } else { 0 };
+    let input: El = if input_chars == 0 { space().width(0).into() } else { t(format!("入力: {}", ellipsize(&input_name, input_chars)), ts::CAPTION, input_col).into() };
     let bar = row![
         name,
         saved,
         sep(),
         meter,
         input,
+        sep(),
+        tempo_cluster(app),
         sep(),
         out,
         space().width(Length::Fill),
@@ -225,6 +264,123 @@ fn topbar(app: &App) -> El<'_> {
     container(bar).padding([0, 12]).height(dim::SIZE_TOPBAR).align_y(Alignment::Center).width(Length::Fill).style(boxed(c::BACKGROUND_PANEL, c::BORDER_SUBTLE, 0.0)).into()
 }
 
+// ───────── 012 マスターテンポ ─────────
+
+/// テンポの出どころの言葉と色
+fn tempo_source(src: &str) -> (&'static str, Tone, Color) {
+    match src {
+        "manual" => ("manual", Tone::Cue, c::CUE_DEFAULT),
+        "hold" => ("hold", Tone::Warning, c::WARNING_DEFAULT),
+        _ => ("auto", Tone::Accent, c::ACCENT_DEFAULT),
+    }
+}
+
+/// トップバーの BPM の塊:拍の点滅・BPM・auto/hold/manual・確信度(低・中のときだけ)・TAP・補正
+fn tempo_cluster(app: &App) -> El<'_> {
+    let Some(tp) = app.st.as_ref().and_then(|s| s.tempo.as_ref()) else {
+        // 古いエンジン(v1.1 を知らない)・未接続
+        let label = if app.connected() { "BPM —(このエンジンは拍に未対応)" } else { "BPM —" };
+        return t(label, ts::CAPTION, c::TEXT_DISABLED).into();
+    };
+    let connected = app.connected();
+    let on = |m: Msg| connected.then_some(m);
+    let fl = |k: &str| app.key_flash.as_ref().is_some_and(|(kk, t)| *kk == k && t.elapsed().as_millis() < 150);
+    let (src, tone, lit) = tempo_source(&tp.source);
+    let conf = tp.detected_conf;
+    let conf_el: El = match conf {
+        // 確信度が高いときは何も出さない(静かな画面)。低い・中くらいのときだけ出す
+        Some(v) if tp.source != "manual" && v < crate::protocol::TEMPO_CONF_LOW => w::confidence_meter(Confidence::Low),
+        Some(v) if tp.source != "manual" && v < crate::protocol::TEMPO_CONF_HIGH => w::confidence_meter(Confidence::Mid),
+        _ => space().width(0).into(),
+    };
+    // 倍・半分を当てているとき(約束にない項目 `scale`。B のエンジンが出す)
+    let scale = tp.scale.filter(|k| (k - 1.0).abs() > 0.01);
+    let scale_txt = scale.map(|k| if k > 1.0 { format!("×{k:.0}") } else { format!("÷{:.0}", 1.0 / k) });
+    let scale_el: El = match &scale_txt {
+        Some(s) => mono(s.clone(), ts::CAPTION, c::TEXT_ACCENT).font(MONO_BOLD).into(),
+        None => space().width(0).into(),
+    };
+    let f1 = |v: Option<f64>| v.map(|x| format!("{x:.1}")).unwrap_or("—".into());
+    let detail = column![
+        t("マスターテンポ", ts::CAPTION, c::TEXT_SECONDARY).font(BOLD),
+        mono(format!("いま {:.1} BPM({src})・拍 {}", tp.bpm, tp.beat_count as i64), ts::CAPTION, c::TEXT_PRIMARY),
+        mono(format!("解析 {} BPM・確信度 {}{}", f1(tp.detected_bpm), tp.detected_conf.map(|x| format!("{x:.2}")).unwrap_or("—".into()), scale_txt.as_deref().map(|s| format!("・解析に {s} をかけている")).unwrap_or_default()), ts::CAPTION, c::TEXT_PRIMARY),
+        t(
+            match tp.source.as_str() {
+                "manual" => "manual:タップや補正で決めた値。解析の値では変わりません。「自動」で解析に戻します",
+                "hold" => "hold:解析が取れないので、最後のテンポのまま進めています",
+                _ => "auto:マイクの音の解析に合わせています",
+            },
+            ts::CAPTION,
+            c::TEXT_SECONDARY
+        ),
+    ]
+    .spacing(2);
+    let tip = container(detail).padding(8).style(boxed(c::BACKGROUND_OVERLAY, c::BORDER_DEFAULT, dim::RADIUS_INNER));
+    let readout = row![
+        crate::beat::light(dim::SPACING_12, lit, c::METER_TRACK, c::TEXT_DISABLED),
+        mono(format!("{:5.1}", tp.bpm), ts::TITLE, c::TEXT_PRIMARY).font(MONO_BOLD),
+        t("BPM", ts::CAPTION, c::TEXT_TERTIARY),
+        w::badge(src, tone, false),
+        scale_el,
+        conf_el,
+    ]
+    .spacing(dim::SPACING_6)
+    .align_y(Alignment::Center);
+    let mut r = row![tooltip(readout, tip, tooltip::Position::Bottom), press_key("T", "TAP", on(Msg::Tap), fl("T"), dim::SIZE_CONTROL_SM)].spacing(dim::SPACING_8).align_y(Alignment::Center);
+    if app.win_width >= TEMPO_INLINE_WIDTH {
+        r = r.push(tempo_adjust(app));
+    } else {
+        r = r.push(small_button_maybe(if app.tempo_open { "補正 ▴" } else { "補正 ▾" }, Some(Msg::ToggleTempoPanel), if app.tempo_open { Variant::Primary } else { Variant::Secondary }));
+    }
+    r.into()
+}
+
+/// BPM の補正のボタン(−1 / +1、÷2 / ×2、拍の頭、自動に戻す)
+fn tempo_adjust(app: &App) -> El<'_> {
+    let connected = app.connected() && app.engine_sequences();
+    let on = |m: Msg| connected.then_some(m);
+    let fl = |k: &str| app.key_flash.as_ref().is_some_and(|(kk, t)| *kk == k && t.elapsed().as_millis() < 150);
+    let manual = app.st.as_ref().and_then(|s| s.tempo.as_ref()).is_some_and(|t| t.source == "manual");
+    let tip = |el: El<'static>, s: &'static str| -> El<'static> {
+        tooltip(el, container(t(s, ts::CAPTION, c::TEXT_PRIMARY)).padding([2, 6]).style(boxed(c::BACKGROUND_OVERLAY, c::BORDER_DEFAULT, dim::RADIUS_INNER)), tooltip::Position::Bottom).into()
+    };
+    row![
+        small_button_maybe("−1", on(Msg::BpmAdjust(-1.0)), Variant::Secondary),
+        small_button_maybe("+1", on(Msg::BpmAdjust(1.0)), Variant::Secondary),
+        tip(small_button_maybe("÷2", on(Msg::TempoScale(0.5)), Variant::Secondary), "解析が倍のテンポを拾ったとき(auto のまま)"),
+        tip(small_button_maybe("×2", on(Msg::TempoScale(2.0)), Variant::Secondary), "解析が半分のテンポを拾ったとき(auto のまま)"),
+        tip(press_key("", "拍の頭", on(Msg::BeatResync), fl("beat"), dim::SIZE_CONTROL_SM), "押した瞬間を拍の頭にする(BPM は変えない)"),
+        tip(small_button_maybe("自動", on(Msg::TempoAuto), if manual { Variant::Primary } else { Variant::Secondary }), "解析の値に戻す(倍・半分も元に戻す)"),
+    ]
+    .spacing(dim::SPACING_4)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// 狭い画面で「補正」を押したときの帯(トップバーのすぐ下。画面を覆わない)
+fn tempo_strip(app: &App) -> Option<El<'_>> {
+    if !app.tempo_open || app.win_width >= TEMPO_INLINE_WIDTH {
+        return None;
+    }
+    let tp = app.st.as_ref().and_then(|s| s.tempo.as_ref())?;
+    let info = format!(
+        "解析 {} BPM・確信度 {}",
+        tp.detected_bpm.map(|x| format!("{x:.1}")).unwrap_or("—".into()),
+        tp.detected_conf.map(|x| format!("{x:.2}")).unwrap_or("—".into())
+    );
+    let r = row![
+        t("テンポの補正", ts::CAPTION, c::TEXT_SECONDARY).font(BOLD),
+        tempo_adjust(app),
+        mono(info, ts::CAPTION, c::TEXT_TERTIARY),
+        space().width(Length::Fill),
+        small_button("閉じる ▴", Msg::ToggleTempoPanel),
+    ]
+    .spacing(dim::SPACING_12)
+    .align_y(Alignment::Center);
+    Some(container(r).padding([4, 12]).width(Length::Fill).style(boxed(c::BACKGROUND_PANEL, c::BORDER_SUBTLE, 0.0)).into())
+}
+
 /// 011:負荷。エンジンのフレームが間に合っているか、デコードが追いついているか。正常なら目立たせない。
 /// 乗せると数字(フレームの間隔・処理時間・遅れの回数、操作画面の描き直しの回数)を出す
 fn load_badge(app: &App) -> El<'_> {
@@ -234,6 +390,8 @@ fn load_badge(app: &App) -> El<'_> {
     let stalls = o.decode_stalls_10s.unwrap_or(0);
     let (label, fg, bg) = match o.load() {
         Load::Unknown => return space().width(0).into(),
+        // 012:狭いときは、正常なら出さない(トップバーに BPM を入れるため)
+        Load::Ok if app.win_width < TOPBAR_COMPACT_WIDTH => return space().width(0).into(),
         Load::Ok => (format!("負荷 {:.1}ms", o.work_ms_p95.unwrap_or(0.0)), c::TEXT_TERTIARY, Color::TRANSPARENT),
         Load::Warn => (format!("⚠ 負荷 遅れ {late}・デコード待ち {stalls}/10秒"), c::WARNING_DEFAULT, c::WARNING_MUTED),
         Load::Bad => (format!("✕ 負荷 遅れ {late}・デコード待ち {stalls}/10秒"), c::DANGER_DEFAULT, c::DANGER_MUTED),
@@ -331,17 +489,22 @@ fn keyhints(app: &App) -> El<'_> {
     if pending {
         r = r.push(hint("Enter", "確定", true)).push(hint("Esc", "却下", true));
     }
+    // 012:T(タップ)・O(on/off)を足した。狭いときは言葉を短くする
+    let short = app.win_width < 1700.0;
+    let l = |long: &'static str, brief: &'static str| if short { brief } else { long };
     r = r
-        .push(hint("Space", "クリップを起動", false))
-        .push(hint("X", "クリップを外す", false))
-        .push(hint("S", "レイヤーを停止", fl("S")))
+        .push(hint("Space", l("クリップを起動", "起動"), false))
+        .push(hint("O", "on/off", fl("O")))
+        .push(hint("X", l("クリップを外す", "外す"), false))
+        .push(hint("S", l("レイヤーを停止", "停止"), fl("S")))
+        .push(hint("T", "タップ", fl("T")))
         .push(hint("R", "再ロック", fl("R")))
-        .push(hint("[ ]", "ナッジ −/+(Shift で 1ms)", fl("[") || fl("]")))
-        .push(hint("\\", "ナッジを 0 に", false))
+        .push(hint("[ ]", l("ナッジ −/+(Shift で 1ms)", "ナッジ"), fl("[") || fl("]")))
+        .push(hint("\\", l("ナッジを 0 に", "ナッジ 0"), false))
         .push(hint("Del", "MVを下げる", fl("Del")))
         .push(hint("↑ ↓", "遅延補正", false))
-        .push(hint("I", "再解析の間隔", false))
-        .push(hint("M", "切り替えモード", false))
+        .push(hint("I", l("再解析の間隔", "再解析"), false))
+        .push(hint("M", l("切り替えモード", "モード"), false))
         .push(hint("F2", "設定", false));
     let target = match (&app.hover_layer, &app.hover_clip) {
         (_, Some((l, i))) => {
@@ -352,7 +515,7 @@ fn keyhints(app: &App) -> El<'_> {
         (Some(l), None) => app.set_layer(l).map(|x| x.name.clone()).unwrap_or_default(),
         _ => "—".into(),
     };
-    r = r.push(space().width(Length::Fill)).push(t("キーの対象(ホバー中):", ts::CAPTION, c::TEXT_TERTIARY)).push(t(target, ts::CAPTION, c::FOCUS_HOVER_TARGET).font(BOLD));
+    r = r.push(space().width(Length::Fill)).push(t(if short { "対象:" } else { "キーの対象(ホバー中):" }, ts::CAPTION, c::TEXT_TERTIARY)).push(t(target, ts::CAPTION, c::FOCUS_HOVER_TARGET).font(BOLD));
     container(r).padding([0, 12]).height(dim::SIZE_KEYHINT_BAR).align_y(Alignment::Center).width(Length::Fill).style(boxed(c::BACKGROUND_PANEL, c::BORDER_SUBTLE, 0.0)).into()
 }
 
@@ -719,7 +882,7 @@ fn layers(app: &App) -> El<'_> {
     for (i, l) in app.set.layers.iter().enumerate().rev() {
         rows = rows.push(layer_row(app, l, i, n));
     }
-    let hint = t("動画・画像のファイルを行にドロップするとクリップになります。クリップは押した瞬間に起動します。右クリックでループの切り替え・外す(ホバー中は X で外す)", ts::CAPTION, c::TEXT_TERTIARY);
+    let hint = t("動画・画像のファイルを行にドロップするとクリップになります。サムネイルを押すとそれだけを出します。下の ON/OFF で選んだものは拍ごとに順に出します(ホバー中は O)。右クリックでループの切り替え・外す(X)", ts::CAPTION, c::TEXT_TERTIARY);
     panel(column![header, scrollable(rows).height(Length::Fill), hint].spacing(12)).padding(12).width(Length::Fill).height(Length::Fill).into()
 }
 
@@ -773,6 +936,32 @@ fn layer_row<'a>(app: &'a App, l: &'a crate::config::SetLayer, idx: usize, n: us
                 segmented(&[("常に表示", Msg::Link(a, "always".into()), link == "always"), ("MVがないときだけ", Msg::Link(b, "when_no_match".into()), link == "when_no_match")], true),
                 space().width(Length::Fill),
                 small_button("■ 停止", Msg::StopLayer(l.id.clone())),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+        // 012:切り替えの速さ。on が 2 つ以上のときだけ意味があるので、それ以外は控えめ(無効の見た目)にする
+        let n_on = l.clips.iter().filter(|c| c.on).count();
+        let active = n_on >= 2;
+        let step = l.step();
+        let opts: Vec<(&str, Msg, bool)> = crate::config::STEP_CHOICES
+            .iter()
+            .map(|&n| (match n { 1 => "1拍", 2 => "2拍", 4 => "4拍", _ => "8拍" }, Msg::StepBeats(l.id.clone(), n), step == n))
+            .collect();
+        // 拍の切り替えを知らない古いエンジンでは、on の最初の 1 つだけを出している
+        let unsupported = active && app.connected() && !app.engine_sequences();
+        let (note, note_col) = if unsupported {
+            ("エンジンが未対応(最初の 1 つだけ)".to_string(), c::WARNING_DEFAULT)
+        } else if active {
+            (format!("on {n_on} 個を順に"), c::TEXT_TERTIARY)
+        } else {
+            ("on 2 つ以上で働く".into(), c::TEXT_DISABLED)
+        };
+        strip = strip.push(
+            row![
+                t("切り替え", ts::CAPTION, if active { c::TEXT_SECONDARY } else { c::TEXT_DISABLED }),
+                segmented(&opts, active && !unsupported),
+                t(note, ts::CAPTION, note_col),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -868,12 +1057,49 @@ fn clip_menu<'a>(layer: &str, i: usize, looped: bool, is_img: bool) -> El<'a> {
         .into()
 }
 
+/// 012:スロットの on/off のブロックの高さ
+const SLOT_BLOCK_HEIGHT: f32 = dim::SIZE_CONTROL_SM;
+
+/// 012:サムネイルの下の、横幅いっぱいの on/off のブロック(押した瞬間に切り替わる)。
+/// 色だけで伝えないよう、印と言葉を変える:off「○ OFF」(枠だけ)/ on「● ON」(薄い塗り)/ いま出している「▶ ON」(濃い塗り)。
+/// on が 2 つ以上なら、切り替えの順番(k/n)も出す
+fn slot_block<'a>(layer: &str, i: usize, on: bool, current: bool, order: Option<usize>, n_on: usize) -> El<'a> {
+    let seq = |mark: &str| match order {
+        Some(k) if n_on >= 2 => format!("{mark} ON {}/{n_on}", k + 1),
+        _ => format!("{mark} ON"),
+    };
+    let (label, fg, bg, bd) = match (on, current) {
+        (true, true) => (seq("▶"), c::TEXT_ON_ACCENT, c::ACCENT_DEFAULT, c::ACCENT_DEFAULT),
+        (true, false) => (seq("●"), c::TEXT_ACCENT, c::ACCENT_SUBTLE, c::ACCENT_DEFAULT),
+        (false, _) => ("○ OFF".to_string(), c::TEXT_TERTIARY, Color::TRANSPARENT, c::BORDER_DEFAULT),
+    };
+    let b = container(t(label, ts::LABEL, fg).font(if on { BOLD } else { UI_FONT }))
+        .center_x(Length::Fill)
+        .height(SLOT_BLOCK_HEIGHT)
+        .align_y(Alignment::Center)
+        .style(boxed(bg, bd, dim::RADIUS_INNER));
+    let tip = container(t("押すと on/off(ホバー中は O)。on のものを拍ごとに順に出す", ts::CAPTION, c::TEXT_PRIMARY)).padding([2, 6]).style(boxed(c::BACKGROUND_OVERLAY, c::BORDER_DEFAULT, dim::RADIUS_INNER));
+    let ma = mouse_area(container(b).padding([2, 2])).on_press(Msg::ToggleSlot(layer.to_string(), i)).interaction(iced::mouse::Interaction::Pointer);
+    tooltip(ma, tip, tooltip::Position::Top).delay(std::time::Duration::from_millis(600)).into()
+}
+
 fn clip_grid<'a>(app: &'a App, l: &'a crate::config::SetLayer, connected: bool, label: Color, dimmed: bool) -> El<'a> {
     let live_file = app.layer_state(&l.id).and_then(|x| x.file.clone()).map(|f| crate::norm(&f));
     let live_pos = app.layer_state(&l.id).and_then(|x| Some((x.pos?, x.duration?)));
+    // 012:on のスロット(並び順)と、切り替え中ならいま出しているスロット(sequence.index)
+    let on_order = l.on_indices();
+    let n_on = on_order.len();
+    let current: Option<usize> = app.layer_state(&l.id).and_then(|x| x.sequence.as_ref()).and_then(|q| {
+        let f = q.files.get(q.index()).map(|f| crate::norm(f))?;
+        let same = |ci: &usize| l.clips.get(*ci).is_some_and(|c| crate::norm(&c.file) == f);
+        on_order.get(q.index()).copied().filter(same).or_else(|| on_order.iter().copied().find(same))
+    });
     let mut r = row![].spacing(8);
     for (i, clip) in l.clips.iter().enumerate() {
-        let playing = live_file.as_deref() == Some(crate::norm(&clip.file).as_str());
+        let playing = match current {
+            Some(ci) => ci == i,
+            None => live_file.as_deref() == Some(crate::norm(&clip.file).as_str()),
+        };
         let hovered = app.hover_clip.as_ref() == Some(&(l.id.clone(), i));
         let flash = app.flash.as_ref().is_some_and(|(fl, fi, t)| *fl == l.id && *fi == i && t.elapsed().as_millis() < 150);
         let missing = app.is_missing(&clip.file);
@@ -911,6 +1137,7 @@ fn clip_grid<'a>(app: &'a App, l: &'a crate::config::SetLayer, connected: bool, 
         }
         let tile = column![
             layers_of_tile,
+            slot_block(&l.id, i, clip.on, playing, on_order.iter().position(|x| *x == i), n_on),
             row![
                 container(space()).width(3).height(12).style(boxed(label, Color::TRANSPARENT, 1.0)),
                 t(file_stem(&clip.file), ts::CAPTION, c::TEXT_PRIMARY).width(Length::Fill),
@@ -949,7 +1176,7 @@ fn clip_grid<'a>(app: &'a App, l: &'a crate::config::SetLayer, connected: bool, 
     // 空きスロット(押すとファイルを選ぶ。ドロップでも追加)
     let drop = container(column![t("+", ts::TITLE, c::TEXT_TERTIARY), t("空きスロット", ts::CAPTION, c::TEXT_TERTIARY)].align_x(Alignment::Center).spacing(2))
         .center(Length::Fixed(dim::SIZE_CLIP_WIDTH))
-        .height(dim::SIZE_CLIP_HEIGHT + 22.0)
+        .height(dim::SIZE_CLIP_HEIGHT + 22.0 + SLOT_BLOCK_HEIGHT + 2.0)
         .style(boxed(Color::TRANSPARENT, c::BORDER_DEFAULT, dim::RADIUS_ELEMENT));
     r = r.push(mouse_area(drop).on_press(Msg::PickClips(l.id.clone())).interaction(iced::mouse::Interaction::Pointer));
     container(scrollable(r).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(4).scroller_width(4))))

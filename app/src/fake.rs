@@ -1,5 +1,5 @@
 //! 偽のエンジン。制御プロトコルを話し、状態をそれらしく変える(開発と確認用)。
-use crate::protocol::{Display, Layer, Match, Matcher, Output, State};
+use crate::protocol::{Display, Layer, Match, Matcher, Output, Sequence, State, Tempo};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -18,10 +18,20 @@ struct Sim {
     song: usize,
     mode: String,
     start_locked: bool,
+    // 012:マスターテンポ(none = テンポを出さない古いエンジンのまね)
+    tempo_kind: String,
+    /// 拍の通し位置(beat_count + beat_phase)
+    beats: f64,
+    /// 解析の倍率(tempo_scale)
+    scale: f64,
+    taps: Vec<Instant>,
 }
 
+/// 偽の「解析の値」
+const FAKE_BPM: f64 = 124.0;
+
 impl Sim {
-    fn new(start_locked: bool) -> Self {
+    fn new(start_locked: bool, tempo_kind: &str) -> Self {
         let mut st = State::default();
         st.output = Output {
             display: Some(1),
@@ -66,7 +76,19 @@ impl Sim {
             },
             Layer { id: "auto".into(), kind: "auto".into(), name: "自動(MV)".into(), link: "always".into(), ..Default::default() },
         ];
-        let mut s = Sim { st, phase_t: 0.0, song: 0, mode: "auto".into(), start_locked };
+        let kind = if tempo_kind.is_empty() { "auto".to_string() } else { tempo_kind.to_string() };
+        if kind != "none" {
+            st.tempo = Some(Tempo {
+                bpm: if kind == "manual" { 130.0 } else { FAKE_BPM },
+                source: if kind == "auto" { "auto".into() } else { kind.clone() },
+                beat_count: 0.0,
+                beat_phase: 0.0,
+                detected_bpm: Some(FAKE_BPM),
+                detected_conf: Some(if kind == "hold" { 0.2 } else { 0.82 }),
+                scale: Some(1.0),
+            });
+        }
+        let mut s = Sim { st, phase_t: 0.0, song: 0, mode: "auto".into(), start_locked, tempo_kind: kind, beats: 0.0, scale: 1.0, taps: vec![] };
         if start_locked {
             s.lock(102.3);
         }
@@ -108,8 +130,47 @@ impl Sim {
         self.phase_t = 0.0;
     }
 
+    /// 012:テンポを進め、拍の頭で切り替えを進める
+    fn step_tempo(&mut self, dt: f64) {
+        let t = self.st.time;
+        let kind = self.tempo_kind.clone();
+        let Some(tp) = self.st.tempo.as_mut() else { return };
+        // 解析の値は少しふらつく。hold のまねでは確信度が低いまま
+        let det = FAKE_BPM * (1.0 + 0.002 * (t * 0.7).sin());
+        tp.detected_bpm = Some(det);
+        tp.detected_conf = Some(if kind == "hold" { 0.2 + 0.05 * (t * 0.5).sin() } else { 0.8 + 0.1 * (t * 0.2).sin() });
+        if tp.source == "auto" || tp.source == "hold" {
+            if tp.detected_conf.unwrap_or(0.0) < 0.35 {
+                tp.source = "hold".into();
+            } else {
+                tp.source = "auto".into();
+                let target = det * self.scale;
+                tp.bpm += (target - tp.bpm) * (dt * 2.0).min(1.0);
+            }
+        }
+        let before = self.beats.floor();
+        self.beats += dt * tp.bpm / 60.0;
+        tp.beat_count = self.beats.floor();
+        tp.beat_phase = self.beats - self.beats.floor();
+        // 拍の頭を越えたら、step_beats で割り切れる拍で次へ
+        let mut b = before + 1.0;
+        while b <= self.beats.floor() {
+            for l in &mut self.st.layers {
+                if let Some(q) = l.sequence.as_mut() {
+                    let step = q.step_beats.max(1.0) as i64;
+                    if !q.files.is_empty() && (b as i64) % step == 0 {
+                        q.index = ((q.index() + 1) % q.files.len()) as f64;
+                        l.file = q.files.get(q.index()).cloned();
+                    }
+                }
+            }
+            b += 1.0;
+        }
+    }
+
     fn step(&mut self, dt: f64) {
         self.phase_t += dt;
+        self.step_tempo(dt);
         let t = self.st.time;
         self.st.matcher.level_db = Some(-20.0 + 6.0 * (t * 1.7).sin() + 2.0 * (t * 7.3).sin());
         let state = self.st.mat.state.clone();
@@ -224,6 +285,7 @@ impl Sim {
                 if let Some(i) = layer_idx(&self.st, &s("layer")) {
                     let l = &mut self.st.layers[i];
                     if l.kind != "auto" {
+                        l.sequence = None;
                         l.file = Some(s("file"));
                         l.pos = Some(0.0);
                         l.duration = Some(12.0);
@@ -234,6 +296,7 @@ impl Sim {
                 if let Some(i) = layer_idx(&self.st, &s("layer")) {
                     let l = &mut self.st.layers[i];
                     if l.kind != "auto" {
+                        l.sequence = None;
                         l.file = None;
                         l.pos = None;
                         l.duration = None;
@@ -271,6 +334,69 @@ impl Sim {
                     self.st.layers.insert(idx, l);
                 }
             }
+            // 012:古いエンジンのまね(none)はテンポのコマンドを知らない
+            "tap" | "bpm_adjust" | "set_bpm" | "tempo_scale" | "beat_resync" | "tempo_auto" | "set_sequence" if self.st.tempo.is_none() => {}
+            "tap" => {
+                let now = Instant::now();
+                // 直近 2 秒のタップだけで決める(偽のエンジンなので簡単に)
+                self.taps.retain(|t| now.duration_since(*t) < Duration::from_secs(2));
+                self.taps.push(now);
+                let tp = self.st.tempo.as_mut().unwrap();
+                if self.taps.len() >= 2 {
+                    let span = now.duration_since(self.taps[0]).as_secs_f64();
+                    tp.bpm = (60.0 * (self.taps.len() - 1) as f64 / span).clamp(40.0, 240.0);
+                    tp.source = "manual".into();
+                    self.beats = self.beats.round();
+                }
+            }
+            "bpm_adjust" => {
+                let tp = self.st.tempo.as_mut().unwrap();
+                tp.bpm = (tp.bpm + f("delta")).clamp(20.0, 300.0);
+                tp.source = "manual".into();
+            }
+            "set_bpm" => {
+                let tp = self.st.tempo.as_mut().unwrap();
+                tp.bpm = f("bpm").clamp(20.0, 300.0);
+                tp.source = "manual".into();
+            }
+            "tempo_scale" => {
+                let k = f("factor");
+                if k > 0.0 {
+                    self.scale *= k;
+                    let tp = self.st.tempo.as_mut().unwrap();
+                    tp.bpm *= k;
+                    tp.scale = Some(self.scale);
+                }
+            }
+            "beat_resync" => self.beats = self.beats.ceil(),
+            "tempo_auto" => {
+                self.scale = 1.0;
+                let tp = self.st.tempo.as_mut().unwrap();
+                tp.source = "auto".into();
+                tp.scale = Some(1.0);
+            }
+            "set_sequence" => {
+                if let Some(i) = layer_idx(&self.st, &s("layer")) {
+                    let files: Vec<String> = v.get("items").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|it| it.get("file").and_then(|f| f.as_str()).map(String::from)).collect()).unwrap_or_default();
+                    let step = v.get("step_beats").and_then(|x| x.as_f64()).unwrap_or(1.0);
+                    let l = &mut self.st.layers[i];
+                    if l.kind != "auto" {
+                        if files.is_empty() {
+                            l.sequence = None;
+                            l.file = None;
+                        } else {
+                            // いま出しているものが残っていれば、それから続ける
+                            let idx = l.file.as_ref().and_then(|f| files.iter().position(|x| x == f)).unwrap_or(0);
+                            l.file = files.get(idx).cloned();
+                            if l.pos.is_none() {
+                                l.pos = Some(0.0);
+                                l.duration = Some(12.0);
+                            }
+                            l.sequence = Some(Sequence { files, index: idx as f64, step_beats: step });
+                        }
+                    }
+                }
+            }
             "set_mode" => {
                 self.mode = s("mode");
                 self.st.mat.mode = Some(self.mode.clone());
@@ -292,10 +418,10 @@ impl Sim {
 }
 
 /// 偽のエンジンを裏で立て、待っているポートを返す
-pub fn spawn(start_locked: bool) -> u16 {
+pub fn spawn(start_locked: bool, tempo_kind: &str) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("偽のエンジン: bind");
     let port = listener.local_addr().unwrap().port();
-    let sim = Arc::new(Mutex::new(Sim::new(start_locked)));
+    let sim = Arc::new(Mutex::new(Sim::new(start_locked, tempo_kind)));
     {
         let sim = sim.clone();
         std::thread::spawn(move || {

@@ -328,9 +328,13 @@ impl Supervisor {
                         if let Some(m) = protocol::parse_line(&line) {
                             match &m {
                                 protocol::Incoming::Hello { .. } => gate = StateGate::default(),
-                                protocol::Incoming::State(s) if !gate.pass(s) => {
-                                    crate::perf::STATE_SKIPPED.fetch_add(1, Ordering::Relaxed);
-                                    continue;
+                                protocol::Incoming::State(s) => {
+                                    // 012:拍の位置は、画面に渡さない state でも覚えておく(点滅は手元で進める)
+                                    crate::beat::update(s.tempo.as_ref());
+                                    if !gate.pass(s) {
+                                        crate::perf::STATE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -339,6 +343,7 @@ impl Supervisor {
                     }
                 }
             }
+            crate::beat::clear();
             let _ = tx.send(gen);
         });
         self.stream = Some(s);
