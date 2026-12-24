@@ -65,14 +65,14 @@ pub struct Args {
     pub test_tempo: bool,
 }
 
-const USAGE: &str = "使い方: app.exe [オプション]
+const USAGE: &str = "使い方: app [オプション]
   (引数なしで起動すると操作画面が開き、エンジンを起動またはつなぎ直す)
 
   --window                エンジンを窓で出す(設定は変えない)
   --settings              設定パネルを開いた状態で始める
   --first-run             はじめて開いたときの画面にする(MV のフォルダを空として扱う)
   --size 1600x900         窓の大きさ
-  --bin-dir <フォルダ>    player.exe・matcher-live.exe・build-library.exe・ffmpeg.exe の場所
+  --bin-dir <フォルダ>    player・matcher-live・build-library・ffmpeg の場所(macOS の ffmpeg は、なければ Homebrew の場所)
   --player / --matcher / --builder / --ffmpeg <ファイル>   それぞれの場所
   --library <フォルダ>    照合データの場所
 確かめる用:
@@ -92,7 +92,7 @@ const USAGE: &str = "使い方: app.exe [オプション]
   --test-tempo            タップ・BPM の補正・スロットの on/off・切り替えの速さを順に試す(10 秒後から約 30 秒)
   --help                  これを出して終わる
 環境変数:
-  APP_DATA_DIR            設定とデータの置き場所(既定は %LOCALAPPDATA%\\vj-preview)
+  APP_DATA_DIR            設定とデータの置き場所(既定は %LOCALAPPDATA%\\vj-preview、macOS は ~/Library/Application Support/vj-preview)
   ENGINE_BIN_DIR / ENGINE_PLAYER / ENGINE_MATCHER / ENGINE_BUILDER / ENGINE_FFMPEG
   ENGINE_PLAYER_ARGS      エンジンに足す引数(確かめる用。例 --gpu low)
 ";
@@ -203,16 +203,31 @@ pub struct Paths {
     pub library: PathBuf,
 }
 
+fn exe(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// 同じフォルダになければ、macOS では Homebrew の場所も探す(Finder から起動すると PATH に Homebrew が入らない)
+fn find_ffmpeg(dir: &Path) -> PathBuf {
+    let bundled = dir.join(exe("ffmpeg"));
+    if cfg!(target_os = "macos") && !bundled.is_file() {
+        if let Some(p) = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].map(PathBuf::from).into_iter().find(|p| p.is_file()) {
+            return p;
+        }
+    }
+    bundled
+}
+
 impl Paths {
     fn new(a: &Args) -> Self {
         let dir = a.bin_dir.clone().unwrap_or_else(|| {
             std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default()
         });
         Paths {
-            player: a.player.clone().unwrap_or_else(|| dir.join("player.exe")),
-            matcher: a.matcher.clone().unwrap_or_else(|| dir.join("matcher-live.exe")),
-            builder: a.builder.clone().unwrap_or_else(|| dir.join("build-library.exe")),
-            ffmpeg: a.ffmpeg.clone().unwrap_or_else(|| dir.join("ffmpeg.exe")),
+            player: a.player.clone().unwrap_or_else(|| dir.join(exe("player"))),
+            matcher: a.matcher.clone().unwrap_or_else(|| dir.join(exe("matcher-live"))),
+            builder: a.builder.clone().unwrap_or_else(|| dir.join(exe("build-library"))),
+            ffmpeg: a.ffmpeg.clone().unwrap_or_else(|| find_ffmpeg(&dir)),
             library: a.library.clone().unwrap_or_else(|| config::data_dir().join("library")),
         }
     }
@@ -1661,11 +1676,13 @@ impl App {
             Key::Named(Named::Escape) if self.clip_menu.is_some() => Some(Msg::ClipMenu(None)),
             Key::Named(Named::Escape) if self.settings_open => Some(Msg::ToggleSettings),
             Key::Named(Named::Delete) if !repeat => Some(Msg::Release),
+            // Mac のキーボードの delete は Backspace として届く
+            Key::Named(Named::Backspace) if cfg!(target_os = "macos") && !repeat => Some(Msg::Release),
             Key::Named(Named::ArrowUp) => Some(Msg::LatencyDelta(if fine { 1 } else { 5 })),
             Key::Named(Named::ArrowDown) => Some(Msg::LatencyDelta(if fine { -1 } else { -5 })),
             Key::Named(Named::Space) if !repeat => self.hover_clip.clone().map(|(l, i)| Msg::Trigger(l, i)),
             Key::Character(c) => match c.to_lowercase().as_str() {
-                "s" if modifiers.control() => Some(Msg::SaveSet),
+                "s" if modifiers.command() => Some(Msg::SaveSet),
                 // 012:タップ(押した時刻を 1 拍として数える)。ホバー中のクリップの on/off
                 "t" if !repeat => Some(Msg::Tap),
                 "o" if !repeat => self.hover_clip.clone().map(|(l, i)| Msg::ToggleSlot(l, i)),
@@ -1685,7 +1702,7 @@ impl App {
                 "l" if !repeat => Some(Msg::ToggleLibrary),
                 "s" if !repeat => self.hover_layer.clone().filter(|l| l != "auto").map(Msg::StopLayer),
                 // ホバー中のクリップをスロットから外す(Delete は「MVを下げる」)
-                "x" if !repeat && !modifiers.control() => self.hover_clip.clone().map(|(l, i)| Msg::RemoveClip(l, i)),
+                "x" if !repeat && !modifiers.command() => self.hover_clip.clone().map(|(l, i)| Msg::RemoveClip(l, i)),
                 _ => None,
             },
             _ => None,

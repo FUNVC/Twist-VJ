@@ -1,4 +1,4 @@
-//! 設定(%LOCALAPPDATA% に保存)とセット(レイヤー・クリップの並び)。
+//! 設定(data_dir に保存)とセット(レイヤー・クリップの並び)。
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -12,7 +12,14 @@ pub fn data_dir() -> PathBuf {
     // 確かめるとき用:APP_DATA_DIR で置き場所を変えられる
     let d = match std::env::var_os("APP_DATA_DIR") {
         Some(d) => PathBuf::from(d),
-        None => std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(DATA_DIR_NAME),
+        None => {
+            let base = if cfg!(target_os = "macos") {
+                std::env::home_dir().map(|h| h.join("Library/Application Support"))
+            } else {
+                std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+            };
+            base.unwrap_or_else(std::env::temp_dir).join(DATA_DIR_NAME)
+        }
     };
     let _ = std::fs::create_dir_all(&d);
     d

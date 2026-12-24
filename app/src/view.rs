@@ -827,7 +827,7 @@ fn settings(app: &App) -> El<'_> {
         field("遅延補正", row![small_button("−5", Msg::LatencyDelta(-5)), mono(format!("{:+} ms", app.cfg.latency_ms), ts::MONO_VALUE, c::TEXT_PRIMARY), small_button("+5", Msg::LatencyDelta(5)), t("映像を前倒しする量", ts::CAPTION, c::TEXT_TERTIARY)].spacing(6).align_y(Alignment::Center).into()),
         field("セット", column![
             t(app.set_path.display().to_string(), ts::CAPTION, c::TEXT_TERTIARY),
-            row![small_button("保存 (Ctrl+S)", Msg::SaveSet), small_button("読み込む…", Msg::LoadSet), small_button("別名で新しく", Msg::NewSet)].spacing(6)
+            row![small_button(if cfg!(target_os = "macos") { "保存 (⌘S)" } else { "保存 (Ctrl+S)" }, Msg::SaveSet), small_button("読み込む…", Msg::LoadSet), small_button("別名で新しく", Msg::NewSet)].spacing(6)
         ].spacing(4).into()),
         container(space()).height(1).width(Length::Fill).style(boxed(c::BORDER_SUBTLE, Color::TRANSPARENT, 0.0)),
         field("エンジン", column![
