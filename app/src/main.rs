@@ -795,11 +795,12 @@ impl App {
             None if lib_ok => {
                 let _ = std::fs::write(Self::sig_path(), &sig);
             }
-            _ => self.rebuild_library(),
+            _ => self.rebuild_library(false),
         }
     }
 
-    fn rebuild_library(&mut self) {
+    /// full は、変わっていない MV も解析し直す
+    fn rebuild_library(&mut self, full: bool) {
         if self.cfg.mv_dir.is_empty() || self.lib.building {
             return;
         }
@@ -812,7 +813,8 @@ impl App {
         self.lib.items.clear();
         self.lib.message = "照合データを作っています".into();
         let tmp = config::data_dir().join("library.new");
-        tools::build_library(self.paths.builder.clone(), self.paths.ffmpeg.clone(), self.cfg.mv_dir.clone(), tmp);
+        let reuse = (!full && self.paths.library.join("songs.json").is_file()).then(|| self.paths.library.clone());
+        tools::build_library(self.paths.builder.clone(), self.paths.ffmpeg.clone(), self.cfg.mv_dir.clone(), reuse, tmp);
     }
 
     pub fn layer_state(&self, id: &str) -> Option<&protocol::Layer> {
@@ -1224,7 +1226,7 @@ impl App {
             }
             Msg::RebuildLibrary => {
                 self.refresh_library_list();
-                self.rebuild_library();
+                self.rebuild_library(true);
             }
             Msg::StopEngine => engine::control(engine::Ctl::Stop),
             Msg::HoverLayer(l) => self.hover_layer = l,
@@ -1581,7 +1583,7 @@ impl App {
                                     self.error = Some((format!("このフォルダに動画が見つかりません: {}", self.cfg.mv_dir), Instant::now()));
                                 } else {
                                     self.lib.message = format!("動画が {} 本見つかりました", self.lib.files.len());
-                                    self.rebuild_library();
+                                    self.rebuild_library(false);
                                 }
                             }
                         }

@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use matcher::dsp::Resampler;
-use matcher::{Library, Method, StreamingMatcher, TempoTracker, SR};
+use matcher::{HashKind, Library, Method, StreamingMatcher, TempoTracker, SR};
 
 fn log(msg: &str) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -199,6 +199,8 @@ impl Engine {
             }
             None => "null".into(),
         };
+        // 32 ビットの確信度は、20 ビットの半分のしきい値で同じ働きになる(指示書 004)。読む側のしきい値を 1 つで済ませるため、20 ビットの尺度にそろえる
+        let scale = if self.lib.kind == HashKind::Triplet32 { 2.0 } else { 1.0 };
         let cands: Vec<String> = est
             .iter()
             .take(3)
@@ -210,7 +212,7 @@ impl Engine {
                     common::json_str(s.map(|s| s.path.as_str()).unwrap_or("")),
                     common::num(e.pos, 4),
                     common::num(e.speed, 6),
-                    common::num(e.conf, 2)
+                    common::num(e.conf * scale, 2)
                 )
             })
             .collect();
@@ -784,17 +786,12 @@ fn main() {
         lib = lib.augmented(n);
     }
     log(&format!(
-        "照合データ: {} 曲、ハッシュ({} ビット){} 件、方式 {:?}、塊 {} 秒{}",
+        "照合データ: {} 曲、ハッシュ({} ビット){} 件、方式 {:?}、塊 {} 秒",
         lib.n_songs(),
         lib.kind.bits(),
         lib.n_entries(),
         method,
         chunk,
-        if lib.kind == matcher::HashKind::Triplet32 {
-            "(32 ビットのハッシュは確信度が低めに出る。しきい値は 5 くらいが 20 ビットの 10 と同じ働き)"
-        } else {
-            ""
-        }
     ));
     let missing: Vec<&str> =
         lib.songs.iter().filter(|s| !Path::new(&s.path).exists()).map(|s| s.name.as_str()).take(5).collect();

@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::library::Library;
@@ -150,57 +150,73 @@ type FastSet<K> = HashSet<K, BuildHasherDefault<KeyHasher>>;
 type Bucket = [u32; 16];
 const ZERO_BUCKET: Bucket = [0; 16];
 
+/// 照合データがこれより大きいときは、仮説ごとの処理を複数のスレッドに分ける。小さいうちは分ける手間のほうが目立つ
+const PARALLEL_MIN_ENTRIES: usize = 5_000_000;
+
+/// 仮説 1 つ分の一致。キーに仮説の番号が入るので仮説どうしは影響し合わず、別々のスレッドで更新できる
+struct Shard {
+    hyp: usize,
+    /// DET_WIN 秒の窓に入っている一致 (入力フレーム, キー)。入力フレームの順
+    det: VecDeque<(i32, u64)>,
+    /// 度数(det にある一致のキーごと。16 個ずつまとめる)
+    counts: FastMap<u64, Bucket>,
+    /// c > 0 かつ c2 >= thr のキー(候補になりうるもの)
+    hot: FastSet<u64>,
+    /// hot に入れる c2 の下限(3 以上)。候補の上位 TOPK 個が必ず hot に入るように、上位 TOPK 番目の c2 - 4 まで上げる。
+    /// hot が TOPK 個を切ったら全部を数え直して下げる
+    thr: u32,
+    /// 曲ごとの FIT_WIN 秒の窓の一致 (入力フレーム, 原曲フレーム)。入力フレームの順
+    groups: Vec<VecDeque<(i32, i32)>>,
+    n_fit: usize,
+    n_matches_total: u64,
+    n_rebuild: u64,
+    /// 候補の上位 TOPK 個 (c2, キー)
+    top: Vec<(u32, u64)>,
+}
+
+/// 度数の多い順(同点はキーの小さい順)
+fn by_count(a: &(u32, u64), b: &(u32, u64)) -> std::cmp::Ordering {
+    b.0.cmp(&a.0).then(a.1.cmp(&b.1))
+}
+
 pub struct StreamingMatcher {
     lib: Arc<Library>,
     pub hyps: Vec<Hypothesis>,
     ex: PeakExtractor,
     peaks: Vec<Peak>,
     hashed_until: i64,
-    /// DET_WIN 秒の窓に入っている一致 (入力フレーム, キー)。入力フレームの順
-    det: VecDeque<(i32, u64)>,
-    /// 度数(det にある一致のキーごと。16 個ずつまとめる)
-    counts: FastMap<u64, Bucket>,
-    /// c > 0 かつ c2 >= 3 のキー(候補になりうるもの)
-    hot: FastSet<u64>,
-    /// hot に入れる c2 の下限(3 以上)。候補の上位 TOPK 個が必ず hot に入るように、上位 TOPK 番目の c2 - 4 まで上げる。
-    /// hot が TOPK 個を切ったら全部を数え直して下げる
-    thr: u32,
-    /// (仮説, 曲) ごとの FIT_WIN 秒の窓の一致 (入力フレーム, 原曲フレーム)。入力フレームの順
-    groups: Vec<VecDeque<(i32, i32)>>,
+    /// hyps と同じ順
+    shards: Vec<Shard>,
+    /// 仮説ごとの処理を分けるスレッドの数(1 なら分けない)
+    workers: usize,
     n_songs: usize,
     pub timing: Timing,
-    /// 照合データを引いて得た一致の総数
-    pub n_matches_total: u64,
-    n_fit: usize,
     pairs: Vec<Pair>,
     triplets: Vec<Triplet>,
-    /// hot を全部数え直した回数
-    pub n_rebuild: u64,
 }
 
 impl StreamingMatcher {
     pub fn new(lib: Arc<Library>, method: Method) -> Self {
+        // 映像の出力とデコードのために、コアの半分は空けておく
+        let workers = if lib.n_entries() < PARALLEL_MIN_ENTRIES { 1 } else { std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)) };
+        Self::with_workers(lib, method, workers)
+    }
+
+    fn with_workers(lib: Arc<Library>, method: Method, workers: usize) -> Self {
         let hyps = hypotheses(method);
         let n_songs = lib.n_songs();
-        let n_hs = hyps.len() * n_songs.max(1);
         Self {
             lib,
+            shards: (0..hyps.len()).map(|h| Shard::new(h, n_songs)).collect(),
             hyps,
             ex: PeakExtractor::new(),
             peaks: Vec::new(),
             hashed_until: 0,
-            det: VecDeque::new(),
-            counts: FastMap::default(),
-            hot: FastSet::default(),
-            thr: 3,
-            groups: (0..n_hs).map(|_| VecDeque::new()).collect(),
+            workers,
             n_songs,
             timing: Timing::default(),
-            n_matches_total: 0,
-            n_fit: 0,
             pairs: Vec::new(),
             triplets: Vec::new(),
-            n_rebuild: 0,
         }
     }
 
@@ -209,14 +225,24 @@ impl StreamingMatcher {
         self.ex.samples_in
     }
 
-    /// FIT_WIN 秒の窓にある一致の数
-    pub fn window_matches(&self) -> usize {
-        self.n_fit
+    /// 照合データを引いて得た一致の総数
+    pub fn n_matches_total(&self) -> u64 {
+        self.shards.iter().map(|s| s.n_matches_total).sum()
     }
 
-    /// 候補になりうるキー(c > 0 かつ c2 >= 3)の数
+    /// FIT_WIN 秒の窓にある一致の数
+    pub fn window_matches(&self) -> usize {
+        self.shards.iter().map(|s| s.n_fit).sum()
+    }
+
+    /// 候補になりうるキーの数
     pub fn hot_keys(&self) -> usize {
-        self.hot.len()
+        self.shards.iter().map(|s| s.hot.len()).sum()
+    }
+
+    /// hot を全部数え直した回数
+    pub fn n_rebuild(&self) -> u64 {
+        self.shards.iter().map(|s| s.n_rebuild).sum()
     }
 
     /// 16 kHz モノラルの塊を渡し、その塊の最後のサンプルの時点の推定を返す(確信度の高い順)。
@@ -263,6 +289,95 @@ impl StreamingMatcher {
         self.timing.lookup += (t2 - t1).as_secs_f64();
         self.timing.analyze += (t3 - t2).as_secs_f64();
         est
+    }
+
+    fn each_shard(&mut self, f: impl Fn(&mut Shard) + Sync) {
+        if self.workers <= 1 {
+            self.shards.iter_mut().for_each(f);
+            return;
+        }
+        let rest = Mutex::new(self.shards.iter_mut());
+        std::thread::scope(|sc| {
+            for _ in 0..self.workers {
+                sc.spawn(|| loop {
+                    let next = rest.lock().unwrap().next();
+                    let Some(s) = next else { break };
+                    f(s);
+                });
+            }
+        });
+    }
+
+    /// ピーク対(または 3 点)をアンカーの順(= 入力フレームの順)に、仮説ごとにハッシュにして引く
+    fn lookup<T: Sync>(&mut self, items: &[T], hash: impl Fn(&T, &HashParams) -> (i64, Option<u32>) + Sync) {
+        let lib = self.lib.clone();
+        let hyps = self.hyps.clone();
+        self.each_shard(|s| s.lookup(&lib, &hyps[s.hyp], items, &hash));
+    }
+
+    fn analyze(&mut self, now_frame: f64) -> Vec<Estimate> {
+        let fit_from = now_frame - FIT_WIN / FRAME_SEC;
+        let det_from = now_frame - DET_WIN / FRAME_SEC;
+        self.each_shard(|s| {
+            s.expire(fit_from, det_from);
+            s.update_top();
+        });
+        let mut cand: Vec<(u32, u64)> = self.shards.iter().flat_map(|s| s.top.iter().copied()).collect();
+        cand.sort_by(by_count);
+        cand.truncate(TOPK);
+        let t_ref = Instant::now();
+        let mut best: Vec<Estimate> = Vec::new();
+        let (mut tq, mut tr) = (Vec::new(), Vec::new());
+        for &(c2, k) in &cand {
+            let hs = (k >> 24) as usize;
+            let obin = (k & ((1 << 24) - 1)) as i64 - (1 << 23);
+            let h = hs / self.n_songs;
+            let s = hs % self.n_songs;
+            let bi = best.iter().position(|e| e.song == s);
+            if let Some(i) = bi {
+                if best[i].conf >= c2 as f64 {
+                    continue;
+                }
+            }
+            tq.clear();
+            tr.clear();
+            for &(a, b) in &self.shards[h].groups[s] {
+                tq.push(a as f64);
+                tr.push(b as f64);
+            }
+            let center = (obin as f64 + 0.5) * OBIN;
+            if let Some(e) = refine(self.hyps[h].alpha, h, s, center, now_frame, det_from, &tq, &tr) {
+                match bi {
+                    None => best.push(e),
+                    Some(i) => {
+                        if e.conf > best[i].conf {
+                            best[i] = e;
+                        }
+                    }
+                }
+            }
+        }
+        self.timing.refine += t_ref.elapsed().as_secs_f64();
+        // 確信度の高い順(同点は先に入った順)
+        best.sort_by(|a, b| b.conf.partial_cmp(&a.conf).unwrap_or(std::cmp::Ordering::Equal));
+        best
+    }
+}
+
+impl Shard {
+    fn new(hyp: usize, n_songs: usize) -> Self {
+        Self {
+            hyp,
+            det: VecDeque::new(),
+            counts: FastMap::default(),
+            hot: FastSet::default(),
+            thr: 3,
+            groups: (0..n_songs).map(|_| VecDeque::new()).collect(),
+            n_fit: 0,
+            n_matches_total: 0,
+            n_rebuild: 0,
+            top: Vec::new(),
+        }
     }
 
     /// キー k の一致の数
@@ -338,8 +453,7 @@ impl StreamingMatcher {
             }
         }
         let thr = if all.len() > TOPK {
-            let by = |a: &(u32, u64), b: &(u32, u64)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
-            all.select_nth_unstable_by(TOPK - 1, by);
+            all.select_nth_unstable_by(TOPK - 1, by_count);
             all[TOPK - 1].0.saturating_sub(4).max(3)
         } else {
             3
@@ -350,39 +464,31 @@ impl StreamingMatcher {
         self.n_rebuild += 1;
     }
 
-    /// ピーク対(または 3 点)をアンカーの順(= 入力フレームの順)に、仮説ごとにハッシュにして引く
-    fn lookup<T>(&mut self, items: &[T], hash: impl Fn(&T, &HashParams) -> (i64, Option<u32>)) {
-        let lib = self.lib.clone();
-        let ns = self.n_songs as u32;
-        let mut n = 0u64;
+    fn lookup<T>(&mut self, lib: &Library, hy: &Hypothesis, items: &[T], hash: impl Fn(&T, &HashParams) -> (i64, Option<u32>)) {
+        let base = self.hyp as u32 * lib.n_songs() as u32;
+        let mut n = 0usize;
         for it in items {
-            for hi in 0..self.hyps.len() {
-                let hy = self.hyps[hi];
-                let (t1, h) = hash(it, &hy.hp);
-                let Some(h) = h else { continue };
-                let tq = t1 as i32;
-                for &e in lib.lookup(h) {
-                    let song = Library::entry_song(e) as u32;
-                    let tref = Library::entry_t(e);
-                    let off = tref as f64 - hy.alpha * tq as f64;
-                    let ob = (off / OBIN).floor() as i64;
-                    let hs = hi as u32 * ns + song;
-                    let key = ((hs as u64) << 24) + (ob + (1 << 23)) as u64;
-                    self.groups[hs as usize].push_back((tq, tref as i32));
-                    self.det.push_back((tq, key));
-                    self.bump(key, 1);
-                    n += 1;
-                }
+            let (t1, h) = hash(it, &hy.hp);
+            let Some(h) = h else { continue };
+            let tq = t1 as i32;
+            for &e in lib.lookup(h) {
+                let song = Library::entry_song(e);
+                let tref = Library::entry_t(e);
+                let off = tref as f64 - hy.alpha * tq as f64;
+                let ob = (off / OBIN).floor() as i64;
+                let key = (((base + song as u32) as u64) << 24) + (ob + (1 << 23)) as u64;
+                self.groups[song].push_back((tq, tref as i32));
+                self.det.push_back((tq, key));
+                self.bump(key, 1);
+                n += 1;
             }
         }
-        self.n_fit += n as usize;
-        self.n_matches_total += n;
+        self.n_fit += n;
+        self.n_matches_total += n as u64;
     }
 
-    fn analyze(&mut self, now_frame: f64) -> Vec<Estimate> {
-        let fit_from = now_frame - FIT_WIN / FRAME_SEC;
-        let det_from = now_frame - DET_WIN / FRAME_SEC;
-        // 度数の差分更新: DET_WIN 秒より古くなった一致を引く(足すのは引いたとき)
+    /// 窓より古い一致を捨てる(度数は差分で更新する。足すのは引いたとき)
+    fn expire(&mut self, fit_from: f64, det_from: f64) {
         while let Some(&(tq, k)) = self.det.front() {
             if (tq as f64) < det_from {
                 self.det.pop_front();
@@ -391,7 +497,6 @@ impl StreamingMatcher {
                 break;
             }
         }
-        // FIT_WIN 秒より古い一致を捨てる
         for g in self.groups.iter_mut() {
             while let Some(&(tq, _)) = g.front() {
                 if (tq as f64) < fit_from {
@@ -402,70 +507,28 @@ impl StreamingMatcher {
                 }
             }
         }
-        if self.det.is_empty() {
-            return Vec::new();
-        }
+    }
+
+    /// 隣の切片ビンも足した度数 c2 >= 3 の候補を、多い順に TOPK 個選ぶ
+    fn update_top(&mut self) {
         if self.hot.len() < TOPK && self.thr > 3 {
             self.rebuild_hot();
         }
-        if self.hot.is_empty() {
-            return Vec::new();
-        }
-        // 隣の切片ビンも足した度数 c2 >= 3 の候補を、多い順に TOPK 個(同点はキーの小さい順)
-        let by = |a: &(u32, u64), b: &(u32, u64)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
         let mut all: Vec<(u32, u64)> = self.hot.iter().map(|&k| (self.c2_of(k), k)).collect();
-        let mut cand: Vec<(u32, u64)> = if all.len() > TOPK {
-            all.select_nth_unstable_by(TOPK - 1, by);
-            all[..TOPK].to_vec()
-        } else {
-            all.clone()
-        };
-        cand.sort_by(by);
+        if all.len() > TOPK {
+            all.select_nth_unstable_by(TOPK - 1, by_count);
+        }
+        self.top.clear();
+        self.top.extend(all.iter().take(TOPK));
         // hot が大きすぎたら下限を上げて減らす(上位 TOPK 番目の c2 - 4 まで)
         if all.len() > 8 * TOPK {
-            let new_thr = cand[TOPK - 1].0.saturating_sub(4).max(3);
+            let new_thr = all[TOPK - 1].0.saturating_sub(4).max(3);
             if new_thr > self.thr {
                 self.thr = new_thr;
                 self.hot.clear();
                 self.hot.extend(all.iter().filter(|x| x.0 >= new_thr).map(|x| x.1));
             }
         }
-        let t_ref = Instant::now();
-        let mut best: Vec<Estimate> = Vec::new();
-        let (mut tq, mut tr) = (Vec::new(), Vec::new());
-        for &(c2, k) in &cand {
-            let hs = (k >> 24) as usize;
-            let obin = (k & ((1 << 24) - 1)) as i64 - (1 << 23);
-            let h = hs / self.n_songs;
-            let s = hs % self.n_songs;
-            let bi = best.iter().position(|e| e.song == s);
-            if let Some(i) = bi {
-                if best[i].conf >= c2 as f64 {
-                    continue;
-                }
-            }
-            tq.clear();
-            tr.clear();
-            for &(a, b) in &self.groups[hs] {
-                tq.push(a as f64);
-                tr.push(b as f64);
-            }
-            let center = (obin as f64 + 0.5) * OBIN;
-            if let Some(e) = refine(self.hyps[h].alpha, h, s, center, now_frame, det_from, &tq, &tr) {
-                match bi {
-                    None => best.push(e),
-                    Some(i) => {
-                        if e.conf > best[i].conf {
-                            best[i] = e;
-                        }
-                    }
-                }
-            }
-        }
-        self.timing.refine += t_ref.elapsed().as_secs_f64();
-        // 確信度の高い順(同点は先に入った順)
-        best.sort_by(|a, b| b.conf.partial_cmp(&a.conf).unwrap_or(std::cmp::Ordering::Equal));
-        best
     }
 }
 
@@ -560,7 +623,7 @@ mod tests {
     use crate::library::{build_song_hashes, SongInfo};
     use crate::peaks::tests::synth;
 
-    impl StreamingMatcher {
+    impl Shard {
         /// 差分で更新した度数と候補の集合が、窓の一致から数え直したものと同じか
         fn check_counts(&self) {
             let mut full: HashMap<u64, u32> = HashMap::new();
@@ -597,6 +660,8 @@ mod tests {
                 duration: 30.0,
                 n_peaks: h.n_peaks,
                 n_hashes: h.hashes.len(),
+                size: 0,
+                mtime: 0,
             });
             hs.push(h);
         }
@@ -608,7 +673,7 @@ mod tests {
         for c in q.chunks(8000) {
             est = m.push(c);
             if check {
-                m.check_counts();
+                m.shards.iter().for_each(Shard::check_counts);
             }
         }
         est
@@ -627,6 +692,19 @@ mod tests {
         assert!((e.pos - 17.0).abs() < 0.03, "{e:?}");
         assert!((e.speed - 1.0).abs() < 0.01, "{e:?}");
         assert!(e.conf > 10.0, "{e:?}");
+    }
+
+    #[test]
+    fn workers_do_not_change_results() {
+        let lib = lib3();
+        let x = synth(30.0, 101);
+        let mut one = StreamingMatcher::with_workers(lib.clone(), Method::ABC, 1);
+        let mut many = StreamingMatcher::with_workers(lib, Method::ABC, 4);
+        for c in x.chunks(8000) {
+            let f = |v: Vec<Estimate>| -> Vec<_> { v.iter().map(|e| (e.song, e.hyp, e.pos.to_bits(), e.conf.to_bits())).collect() };
+            assert_eq!(f(one.push(c)), f(many.push(c)));
+        }
+        assert!(one.n_matches_total() > 0);
     }
 
     #[test]
