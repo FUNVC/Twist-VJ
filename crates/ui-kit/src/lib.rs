@@ -30,9 +30,23 @@ pub use typography::TextStyle;
 /// ui_kit::setup(iced::application(boot, update, view)).theme(|_| ui_kit::theme()).run()
 /// ```
 pub fn setup<P: iced::Program>(app: iced::Application<P>) -> iced::Application<P> {
-    app.font(font::NOTO_SANS_JP_BYTES)
-        .font(font::JETBRAINS_MONO_BYTES)
-        .default_font(font::UI)
+    register_weights(font::NOTO_SANS_JP_BYTES);
+    register_weights(font::JETBRAINS_MONO_BYTES);
+    app.default_font(font::UI)
+}
+
+/// 可変フォントを、太さごとの面として登録する。
+/// 文字を組む cosmic-text は、頼まれた太さと同じ太さで登録された面だけを使う。可変フォントを読み込むだけだと
+/// 既定の太さ(Noto Sans JP は Thin)の 1 面になり、ほかの太さの文字は OS のフォントに置き換わる
+fn register_weights(bytes: &'static [u8]) {
+    use iced::advanced::graphics::text::cosmic_text::fontdb;
+    let mut system = iced::advanced::graphics::text::font_system().write().expect("font system");
+    let db = system.raw().db_mut();
+    let ids = db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(bytes)));
+    let Some(face) = ids.first().and_then(|id| db.face(*id)).cloned() else { return };
+    for weight in (100..=900).step_by(100).filter(|w| *w != face.weight.0) { // literal-ok: 太さは 100 刻みで Thin から Black まで
+        db.push_face_info(fontdb::FaceInfo { weight: fontdb::Weight(weight), ..face.clone() });
+    }
 }
 
 /// `motion::*`(ミリ秒)を [`std::time::Duration`] にする。
