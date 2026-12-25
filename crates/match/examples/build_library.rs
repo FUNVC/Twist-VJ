@@ -2,11 +2,12 @@
 //!
 //!   cargo run --release -p matcher --example build_library -- <MVフォルダ> <出力フォルダ> [--exclude 文字列 ...] [--hash 20|32] [--reuse 前の出力フォルダ] [--jobs 数]
 //!
-//! --reuse: パス・大きさ・更新時刻が同じ MV は、前の照合データをそのまま使う。--jobs: 同時に解析する数(既定はコアの半分)
+//! --reuse: パス・大きさ・更新時刻が同じ MV は、前の照合データをそのまま使う(32 ビットで前の照合データに pairs.bin がなければ解析し直す)。
+//! --jobs: 同時に解析する数(既定はコアの半分)
 //! --hash 20: ピーク対の 20 ビット(001 と同じ)。--hash 32: 3 点の 32 ビット(拡張。曲が多いとき用)。既定は 500 曲まで 20、それより多ければ 32
 //!
 //! <MVフォルダ> の下(再帰)にある動画ファイル(MV)の音声トラックを ffmpeg で 16 kHz モノラルにして取り出し、
-//! 曲ごとのハッシュを <出力フォルダ>/songs.json と fingerprints.bin に保存する。
+//! 曲ごとのハッシュを <出力フォルダ>/songs.json と fingerprints.bin に保存する。32 ビットのときは、曲ごとのピーク対を pairs.bin にも保存する。
 //! songs.json の path は MV の絶対パス。--exclude に指定した文字列をファイル名に含む MV は入れない。
 //! 曲の順(= 曲番号)はパスの文字列の順(Python の build_library.py を WSL で走らせたときと同じ)。
 //! MV フォルダには書き込まない。
@@ -14,13 +15,16 @@
 mod common;
 
 use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
-use matcher::library::{load_songs, save_songs, MAX_SONGS};
-use matcher::{build_song_hashes, HashKind, SongHashes, SongInfo, SR};
+use matcher::library::{load_songs, save_songs, song_hashes_from_peaks, song_pairs, PairsWriter, MAX_SONGS};
+use matcher::peaks::extract_peaks;
+use matcher::{HashKind, PairsFile, SongHashes, SongInfo, SR};
 
 /// これより多いと 20 ビットは偶然の一致が増えすぎて、演奏中の照合のメモリと処理が重くなる(1010 曲で 13 GB、2700 曲で実時間に追いつかない)
 const PAIR20_MAX_SONGS: usize = 500;
@@ -48,9 +52,21 @@ fn file_stamp(p: &Path) -> Option<(u64, u64)> {
     Some((m.len(), t.as_millis() as u64))
 }
 
-fn analyze(v: &Path, (size, mtime): (u64, u64), kind: HashKind) -> Result<(SongInfo, SongHashes), String> {
+/// 曲のピーク対(pairs.bin に書くもの)のありか
+enum PairsAt {
+    /// 前の照合データの pairs.bin の曲番号
+    Old(usize),
+    /// 解析した曲のピーク対を一時ファイルに書いた (位置, 件数)
+    New(u64, usize),
+}
+
+type Analyzed = (SongInfo, SongHashes, Option<Vec<(u32, u32)>>);
+
+fn analyze(v: &Path, (size, mtime): (u64, u64), kind: HashKind) -> Result<Analyzed, String> {
     let x = common::load_ffmpeg_16k(v)?;
-    let h = build_song_hashes(&x, kind);
+    let p = extract_peaks(&x);
+    let h = song_hashes_from_peaks(&p, kind);
+    let pairs = (kind == HashKind::Triplet32).then(|| song_pairs(&p));
     let info = SongInfo {
         id: 0,
         name: v.file_stem().unwrap().to_string_lossy().to_string(),
@@ -61,7 +77,34 @@ fn analyze(v: &Path, (size, mtime): (u64, u64), kind: HashKind) -> Result<(SongI
         size,
         mtime,
     };
-    Ok((info, h))
+    Ok((info, h, pairs))
+}
+
+/// 曲の順に pairs.bin を書く。同じフォルダを --reuse に渡したときも前の pairs.bin を読み終えてから差し替える
+fn write_pairs(out: &Path, at: &[PairsAt], mut old: Option<PairsFile>, tmp: &Path) -> io::Result<()> {
+    let part = out.join("pairs.bin.part");
+    let mut w = PairsWriter::create(&part)?;
+    let mut new = fs::File::open(tmp)?;
+    let mut buf = Vec::new();
+    for a in at {
+        let v = match *a {
+            PairsAt::Old(i) => old.as_mut().expect("Old は前の pairs.bin があるときだけ").read_song(i)?,
+            PairsAt::New(off, n) => {
+                new.seek(SeekFrom::Start(off))?;
+                buf.resize(n * 8, 0);
+                new.read_exact(&mut buf)?;
+                let u = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                buf.chunks_exact(8).map(|c| (u(c), u(&c[4..]))).collect()
+            }
+        };
+        w.push(&v)?;
+    }
+    w.finish()?;
+    // Windows では開いたままのファイルを消したり置き換えたりできない
+    drop(old);
+    drop(new);
+    fs::remove_file(tmp)?;
+    fs::rename(&part, out.join("pairs.bin"))
 }
 
 fn main() {
@@ -122,15 +165,36 @@ fn main() {
         ($($t:tt)*) => { if json { eprintln!($($t)*) } else { println!($($t)*) } };
     }
     let mut old: HashMap<String, (SongInfo, SongHashes)> = HashMap::new();
+    let mut old_pairs: Option<PairsFile> = None;
     if let Some(d) = args.get("reuse") {
         // 読めない・種類が違うときは、全部を解析し直せばよい
         match load_songs(Path::new(d)) {
-            Ok((si, hs, k)) if k == kind => old.extend(si.into_iter().zip(hs).map(|(s, h)| (s.path.clone(), (s, h)))),
+            Ok((si, hs, k)) if k == kind => {
+                let usable = match kind {
+                    HashKind::Pair20 => true,
+                    HashKind::Triplet32 => match PairsFile::open(Path::new(d), si.len()) {
+                        Ok(f) => {
+                            old_pairs = f;
+                            if old_pairs.is_none() {
+                                say!("前の照合データに pairs.bin がないので使わない");
+                            }
+                            old_pairs.is_some()
+                        }
+                        Err(e) => {
+                            say!("前の照合データの pairs.bin を読めないので使わない: {e}");
+                            false
+                        }
+                    },
+                };
+                if usable {
+                    old.extend(si.into_iter().zip(hs).map(|(s, h)| (s.path.clone(), (s, h))));
+                }
+            }
             Ok(_) => say!("前の照合データはハッシュの種類が違うので使わない"),
             Err(e) => say!("前の照合データを読めないので使わない: {e}"),
         }
     }
-    let mut done: Vec<Option<(SongInfo, SongHashes)>> = (0..total).map(|_| None).collect();
+    let mut done: Vec<Option<(SongInfo, SongHashes, Option<PairsAt>)>> = (0..total).map(|_| None).collect();
     let mut todo = Vec::new();
     for (vi, v) in videos.iter().enumerate() {
         let fname = v.file_name().unwrap().to_string_lossy();
@@ -141,8 +205,9 @@ fn main() {
         }
         let stamp = file_stamp(v);
         match old.remove(v.to_string_lossy().as_ref()).filter(|(s, _)| stamp.is_some() && stamp == Some((s.size, s.mtime))) {
-            Some(x) => {
-                done[vi] = Some(x);
+            Some((s, h)) => {
+                let at = (kind == HashKind::Triplet32).then_some(PairsAt::Old(s.id));
+                done[vi] = Some((s, h, at));
                 report(vi, v, "done", "");
             }
             None => todo.push((vi, stamp.unwrap_or_default())),
@@ -153,6 +218,14 @@ fn main() {
         say!("前の照合データから {} 曲を使い回す", done.iter().flatten().count());
     }
 
+    if let Err(e) = fs::create_dir_all(&out) {
+        eprintln!("出力フォルダを作れない: {}: {e}", out.display());
+        std::process::exit(1);
+    }
+    // 解析した曲のピーク対は、全曲を持ち続けないように、届いた順に一時ファイルへ書いておく(曲の順に並べるのは最後)
+    let tmp = out.join("pairs.new.tmp");
+    let mut tmp_w = (kind == HashKind::Triplet32).then(|| io::BufWriter::new(fs::File::create(&tmp).expect("一時ファイルを作れない")));
+    let mut tmp_pos = 0u64;
     let next = AtomicUsize::new(0);
     std::thread::scope(|sc| {
         let (tx, rx) = mpsc::channel();
@@ -169,9 +242,17 @@ fn main() {
             let v = &videos[vi];
             let fname = v.file_name().unwrap().to_string_lossy();
             match r {
-                Ok((s, h)) => {
+                Ok((s, h, pairs)) => {
                     say!("[{vi}] {fname}: {:.1}s ピーク {:.0}/s ハッシュ {:.0}/s", s.duration, s.n_peaks as f64 / s.duration, s.n_hashes as f64 / s.duration);
-                    done[vi] = Some((s, h));
+                    let at = pairs.map(|p| {
+                        let w = tmp_w.as_mut().unwrap();
+                        for (h, t) in &p {
+                            w.write_all(&h.to_le_bytes()).and_then(|_| w.write_all(&t.to_le_bytes())).expect("一時ファイルに書けない");
+                        }
+                        tmp_pos += p.len() as u64 * 8;
+                        PairsAt::New(tmp_pos - p.len() as u64 * 8, p.len())
+                    });
+                    done[vi] = Some((s, h, at));
                     report(vi, v, "done", "");
                 }
                 Err(e) => {
@@ -182,13 +263,27 @@ fn main() {
         }
     });
 
-    let (mut songs, hashes): (Vec<SongInfo>, Vec<SongHashes>) = done.into_iter().flatten().unzip();
+    let mut songs = Vec::new();
+    let mut hashes = Vec::new();
+    let mut pairs_at = Vec::new();
+    for (s, h, at) in done.into_iter().flatten() {
+        songs.push(s);
+        hashes.push(h);
+        pairs_at.extend(at);
+    }
     for (i, s) in songs.iter_mut().enumerate() {
         s.id = i;
     }
     if let Err(e) = save_songs(&out, &songs, &hashes, kind) {
         eprintln!("保存できない: {}: {e}", out.display());
         std::process::exit(1);
+    }
+    if let Some(w) = tmp_w {
+        let r = w.into_inner().map_err(|e| e.into_error()).and_then(|_| write_pairs(&out, &pairs_at, old_pairs, &tmp));
+        if let Err(e) = r {
+            eprintln!("pairs.bin を保存できない: {}: {e}", out.display());
+            std::process::exit(1);
+        }
     }
     let size = std::fs::metadata(out.join("fingerprints.bin")).map(|m| m.len()).unwrap_or(0);
     say!(

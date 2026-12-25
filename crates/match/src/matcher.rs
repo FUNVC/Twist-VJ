@@ -184,6 +184,8 @@ pub struct StreamingMatcher {
     pub hyps: Vec<Hypothesis>,
     ex: PeakExtractor,
     peaks: Vec<Peak>,
+    /// 直近 DET_WIN 秒の確定したピーク(照合には使わない。直線を追う側が読む)
+    recent: Vec<Peak>,
     hashed_until: i64,
     /// hyps と同じ順
     shards: Vec<Shard>,
@@ -211,6 +213,7 @@ impl StreamingMatcher {
             hyps,
             ex: PeakExtractor::new(),
             peaks: Vec::new(),
+            recent: Vec::new(),
             hashed_until: 0,
             workers,
             n_songs,
@@ -223,6 +226,16 @@ impl StreamingMatcher {
     /// 受け取ったサンプルの総数
     pub fn samples_in(&self) -> i64 {
         self.ex.samples_in
+    }
+
+    /// 現在時刻(push に渡した最後のサンプル)のフレーム番号
+    pub fn now_frame(&self) -> f64 {
+        sec_to_frame(self.ex.samples_in as f64 / SR as f64)
+    }
+
+    /// 直近 DET_WIN 秒(と 2 フレーム)の確定したピーク。時刻順
+    pub fn recent_peaks(&self) -> &[Peak] {
+        &self.recent
     }
 
     /// 照合データを引いて得た一致の総数
@@ -249,6 +262,10 @@ impl StreamingMatcher {
     pub fn push(&mut self, x16: &[f32]) -> Vec<Estimate> {
         let t0 = Instant::now();
         let p = self.ex.push(x16, false);
+        self.recent.extend_from_slice(&p);
+        let recent_from = (self.now_frame() - DET_WIN / FRAME_SEC) as i64 - 2;
+        let n_old = self.recent.partition_point(|q| q.t < recent_from);
+        self.recent.drain(..n_old);
         self.peaks.extend(p);
         // 古いピークを捨てる
         let keep_from = self.hashed_until - 2;
@@ -282,8 +299,7 @@ impl StreamingMatcher {
             self.pairs = pairs;
         }
         let t2 = Instant::now();
-        let now_frame = sec_to_frame(self.ex.samples_in as f64 / SR as f64);
-        let est = self.analyze(now_frame);
+        let est = self.analyze(self.now_frame());
         let t3 = Instant::now();
         self.timing.extract += (t1 - t0).as_secs_f64();
         self.timing.lookup += (t2 - t1).as_secs_f64();

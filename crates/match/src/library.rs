@@ -6,17 +6,21 @@
 //! - `<フォルダ>/fingerprints.bin`: リトルエンディアン。
 //!   `b"MFP1"`, u32 版(=1), u32 ハッシュのビット数(20 = ピーク対、32 = 3 点), u32 曲数, 曲ごとに [u32 件数, 件数 × (u32 ハッシュ, u32 原曲フレーム)]
 //!
+//! - `<フォルダ>/pairs.bin`(32 ビットのときだけ): リトルエンディアン。曲ごとのピーク対のハッシュ(20 ビットと同じ作り方)。
+//!   `b"MPR1"`, u32 版(=1), u32 曲数, u64 索引の位置, 曲ごとの [件数 × (u32 ハッシュ, u32 原曲フレーム)](曲の中は (ハッシュ, 原曲フレーム) の順),
+//!   索引の位置から 曲ごとに [u64 その曲の先頭の位置, u32 件数]。1 曲のぶんだけを読む(ファイル全体をメモリに載せない)
+//!
 //! 読み込むと、ハッシュの上位 20 ビットを添字にした表(2^20 + 1 個の開始位置)と、ハッシュ順に並べた
 //! (曲, 原曲フレーム)の配列を作る。20 ビットなら 1 件の検索は表を 2 回引くだけ。32 ビットはその中を二分探索。
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use serde_json::{json, Value};
 
 use crate::peaks::{
-    extract_peaks, hash_pair, hash_triplet, make_pairs, make_triplets, HashKind, HashParams, DT_MAX_LIB, SR,
+    extract_peaks, hash_pair, hash_triplet, make_pairs, make_triplets, HashKind, HashParams, Peak, DT_MAX_LIB, SR,
 };
 
 #[derive(Clone, Debug)]
@@ -45,12 +49,16 @@ pub struct SongHashes {
 
 /// 16 kHz モノラルの曲全体からハッシュを作る。
 pub fn build_song_hashes(x16: &[f32], kind: HashKind) -> SongHashes {
-    let p = extract_peaks(x16);
+    song_hashes_from_peaks(&extract_peaks(x16), kind)
+}
+
+/// 曲全体のピーク(時刻順)からハッシュを作る。
+pub fn song_hashes_from_peaks(p: &[Peak], kind: HashKind) -> SongHashes {
     let mut out = SongHashes { n_peaks: p.len(), ..Default::default() };
     match kind {
         HashKind::Pair20 => {
             let mut pairs = Vec::new();
-            make_pairs(&p, DT_MAX_LIB, None, &mut pairs);
+            make_pairs(p, DT_MAX_LIB, None, &mut pairs);
             for pr in &pairs {
                 if let Some(h) = hash_pair(pr, &HashParams::IDENTITY) {
                     out.hashes.push(h);
@@ -60,7 +68,7 @@ pub fn build_song_hashes(x16: &[f32], kind: HashKind) -> SongHashes {
         }
         HashKind::Triplet32 => {
             let mut tr = Vec::new();
-            make_triplets(&p, DT_MAX_LIB, None, &mut tr);
+            make_triplets(p, DT_MAX_LIB, None, &mut tr);
             for x in &tr {
                 if let Some(h) = hash_triplet(x, &HashParams::IDENTITY) {
                     out.hashes.push(h);
@@ -73,6 +81,14 @@ pub fn build_song_hashes(x16: &[f32], kind: HashKind) -> SongHashes {
     out.hashes.shrink_to_fit();
     out.t.shrink_to_fit();
     out
+}
+
+/// pairs.bin に書く 1 曲分のピーク対: (ハッシュ, 原曲フレーム) を小さい順に並べたもの
+pub fn song_pairs(p: &[Peak]) -> Vec<(u32, u32)> {
+    let h = song_hashes_from_peaks(p, HashKind::Pair20);
+    let mut v: Vec<(u32, u32)> = h.hashes.into_iter().zip(h.t).collect();
+    v.sort_unstable();
+    v
 }
 
 /// 原曲フレームは 20 ビット(約 2 時間 20 分。それより後ろは照合に使わない)、曲は 12 ビット(4096 曲)に詰める
@@ -387,6 +403,93 @@ pub fn load_songs(dir: &Path) -> io::Result<(Vec<SongInfo>, Vec<SongHashes>, Has
     Ok((songs, hs, kind))
 }
 
+const PAIRS_HEADER: u64 = 4 + 4 + 4 + 8;
+
+/// pairs.bin を曲の順に書く
+pub struct PairsWriter {
+    w: io::BufWriter<fs::File>,
+    pos: u64,
+    index: Vec<(u64, u32)>,
+}
+
+impl PairsWriter {
+    pub fn create(path: &Path) -> io::Result<Self> {
+        let mut w = io::BufWriter::new(fs::File::create(path)?);
+        // 曲数と索引の位置は finish で書き直す
+        w.write_all(&[0; PAIRS_HEADER as usize])?;
+        Ok(Self { w, pos: PAIRS_HEADER, index: Vec::new() })
+    }
+
+    /// 次の曲のピーク対((ハッシュ, 原曲フレーム) の順に並べたもの)
+    pub fn push(&mut self, pairs: &[(u32, u32)]) -> io::Result<()> {
+        self.index.push((self.pos, pairs.len() as u32));
+        for &(h, t) in pairs {
+            self.w.write_all(&h.to_le_bytes())?;
+            self.w.write_all(&t.to_le_bytes())?;
+        }
+        self.pos += pairs.len() as u64 * 8;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> io::Result<()> {
+        for &(off, n) in &self.index {
+            self.w.write_all(&off.to_le_bytes())?;
+            self.w.write_all(&n.to_le_bytes())?;
+        }
+        self.w.seek(SeekFrom::Start(0))?;
+        self.w.write_all(b"MPR1")?;
+        self.w.write_all(&1u32.to_le_bytes())?;
+        self.w.write_all(&(self.index.len() as u32).to_le_bytes())?;
+        self.w.write_all(&self.pos.to_le_bytes())?;
+        self.w.flush()
+    }
+}
+
+/// pairs.bin から 1 曲分ずつ読む
+pub struct PairsFile {
+    f: fs::File,
+    n_songs: usize,
+    index_at: u64,
+}
+
+impl PairsFile {
+    /// `<dir>/pairs.bin` を開く。ファイルがなければ Ok(None)。曲数が n_songs と違えば Err
+    pub fn open(dir: &Path, n_songs: usize) -> io::Result<Option<Self>> {
+        let mut f = match fs::File::open(dir.join("pairs.bin")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut magic = [0; 4];
+        f.read_exact(&mut magic)?;
+        if &magic != b"MPR1" || read_u32(&mut f)? != 1 {
+            return Err(bad("pairs.bin の形式か版が違う"));
+        }
+        let n = read_u32(&mut f)? as usize;
+        if n != n_songs {
+            return Err(bad("pairs.bin と songs.json の曲数が違う"));
+        }
+        let mut b = [0; 8];
+        f.read_exact(&mut b)?;
+        Ok(Some(Self { f, n_songs: n, index_at: u64::from_le_bytes(b) }))
+    }
+
+    /// 曲 song のピーク対((ハッシュ, 原曲フレーム) の順)
+    pub fn read_song(&mut self, song: usize) -> io::Result<Vec<(u32, u32)>> {
+        assert!(song < self.n_songs);
+        self.f.seek(SeekFrom::Start(self.index_at + song as u64 * 12))?;
+        let mut b = [0; 12];
+        self.f.read_exact(&mut b)?;
+        let off = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let n = u32::from_le_bytes(b[8..].try_into().unwrap()) as usize;
+        self.f.seek(SeekFrom::Start(off))?;
+        let mut buf = vec![0u8; n * 8];
+        self.f.read_exact(&mut buf)?;
+        let u = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        Ok(buf.chunks_exact(8).map(|c| (u(c), u(&c[4..]))).collect())
+    }
+}
+
 /// 曲の長さ [s](16 kHz のサンプル数から)
 pub fn duration_of(n_samples: usize) -> f64 {
     n_samples as f64 / SR as f64
@@ -407,5 +510,24 @@ mod tests {
         let want: Vec<_> = (0..MAX_SONGS).map(|i| (i, T_MASK as i64)).collect();
         assert_eq!(MAX_SONGS, 4096);
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn pairs_file_reads_each_song() {
+        let dir = std::env::temp_dir().join(format!("pairs-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(PairsFile::open(&dir, 3).unwrap().is_none(), "ファイルがなければ None");
+        let songs = vec![vec![(1u32, 10u32), (5, 3), (5, 9)], vec![], vec![(u32::MAX, u32::MAX)]];
+        let mut w = PairsWriter::create(&dir.join("pairs.bin")).unwrap();
+        for s in &songs {
+            w.push(s).unwrap();
+        }
+        w.finish().unwrap();
+        let mut f = PairsFile::open(&dir, 3).unwrap().unwrap();
+        for i in [2, 0, 1, 0] {
+            assert_eq!(f.read_song(i).unwrap(), songs[i]);
+        }
+        assert!(PairsFile::open(&dir, 4).is_err(), "曲数が違えば読まない");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
