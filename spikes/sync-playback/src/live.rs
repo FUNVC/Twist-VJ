@@ -10,7 +10,7 @@
 
 use crate::comp::{Blend, Comp, Draw, LayerGpu};
 use crate::control::{Control, Preview};
-use crate::data::{Cand, Rec};
+use crate::data::{Cand, Follow, Rec};
 use crate::decoder::Decoder;
 use crate::perf::{Perf, StallMark};
 use crate::play::{draw_text, OV_LINES, OV_SCALE};
@@ -94,6 +94,30 @@ struct Line {
     /// 012:テンポの解析(任意。形が違っても行は捨てない)
     #[serde(default)]
     tempo: Option<Value>,
+    /// ADR 0006:ロック中の曲を追って数えた一致(任意。形が違っても行は捨てない)
+    #[serde(default)]
+    follow: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct LineFollow {
+    song: Value,
+    pos: f64,
+    hits: u32,
+}
+
+fn song_key(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    }
+}
+
+/// 行の follow をエンジンの曲 id に直す。形が違えば None(follow のない行と同じに扱う)。
+/// ids は cands の song → エンジンの曲 id。cands に出たことのない曲はロック中の曲ではないので落とす
+fn follows(v: Option<Value>, ids: &HashMap<String, i64>) -> Option<Vec<Follow>> {
+    let items: Vec<LineFollow> = serde_json::from_value(v?).ok()?;
+    Some(items.into_iter().filter_map(|f| Some(Follow { song: *ids.get(&song_key(&f.song))?, pos: f.pos, hits: f.hits })).collect())
 }
 
 enum Msg {
@@ -555,6 +579,8 @@ struct App {
     recs: Vec<Rec>,
     rx: Receiver<Msg>,
     song_ids: HashMap<String, i64>,
+    /// cands の song → 曲 id(follow を引く用)
+    follow_ids: HashMap<String, i64>,
     song_names: HashMap<i64, String>,
     layers: Vec<Layer>,
     comp: Option<Comp>,
@@ -648,13 +674,12 @@ impl App {
                     }
                     let mut cands = Vec::new();
                     for c in l.cands {
-                        let key = match &c.song {
-                            serde_json::Value::String(s) => s.clone(),
-                            v => v.to_string(),
-                        };
-                        let key = format!("{key}\u{0}{}", c.file);
+                        let song = song_key(&c.song);
+                        let key = format!("{song}\u{0}{}", c.file);
                         let next = self.song_ids.len() as i64;
                         let id = *self.song_ids.entry(key).or_insert(next);
+                        // follow には file がないので、song だけで引けるようにする(同じ song が別の file で来たら新しいほう)
+                        self.follow_ids.insert(song, id);
                         if id == next {
                             let path = PathBuf::from(&c.file);
                             let name = match &c.song {
@@ -670,7 +695,8 @@ impl App {
                     // 時刻が戻る・未来の行は、届いた時刻に寄せる(先の時刻のまま貯めると読まれないため)
                     let last = self.recs.last().map(|r| r.t).unwrap_or(f64::MIN);
                     let t = l.epoch.min(now).max(last);
-                    self.recs.push(Rec { t, cands });
+                    let follow = follows(l.follow, &self.follow_ids);
+                    self.recs.push(Rec { t, cands, follow });
                 }
                 Msg::Bad(e) => {
                     self.bad += 1;
@@ -1817,6 +1843,7 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
         recs: Vec::new(),
         rx,
         song_ids: HashMap::new(),
+        follow_ids: HashMap::new(),
         song_names: HashMap::new(),
         layers: vec![generic, auto],
         comp: None,
@@ -1918,4 +1945,24 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_follow() {
+        let ids = HashMap::from([("a".to_string(), 0), ("7".to_string(), 1)]);
+        let line = |follow: &str| serde_json::from_str::<Line>(&format!(r#"{{"t":1.0,"epoch":2.0,"cands":[]{follow}}}"#)).unwrap();
+        // 文字列でも数でも cands と同じ曲に引く。cands に出ていない曲は落とす
+        let f = follows(line(r#","follow":[{"song":"a","pos":4.5,"speed":1.0,"hits":7},{"song":7,"pos":1.0,"speed":1.0,"hits":0},{"song":"x","pos":1.0,"speed":1.0,"hits":3}]"#).follow, &ids).unwrap();
+        assert_eq!(f.iter().map(|f| (f.song, f.pos, f.hits)).collect::<Vec<_>>(), vec![(0, 4.5, 7), (1, 1.0, 0)]);
+        assert!(follows(line("").follow, &ids).is_none());
+        assert_eq!(follows(line(r#","follow":[]"#).follow, &ids).unwrap().len(), 0);
+        // 壊れた follow でも行は読め、follow のない行と同じになる
+        for bad in [r#","follow":{"song":"a"}"#, r#","follow":null"#, r#","follow":[{"song":"a","pos":"x","hits":1}]"#] {
+            assert!(follows(line(bad).follow, &ids).is_none(), "{bad}");
+        }
+    }
 }

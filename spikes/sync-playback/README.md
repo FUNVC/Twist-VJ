@@ -65,11 +65,16 @@ $exe = "G:\vj\spikes\sync-playback\target\release\sync-playback.exe"
 | `--theta` | 8 | 確信度のしきい値(002 の「持続 3 時点+しきい値 8」) |
 | `--persist-sec` | 1.5 | 持続条件。結果は 0.5 秒ごとなので 3 時点 |
 | `--settle-sec` | 5 | ロックから速度を更新し続ける時間(この間は結果が来るたびにアンカーを置き換える) |
-| `--lose-sec` | 2 | ロック中の曲がどの候補にも出なくなってから黒に戻すまで |
+| `--lose-sec` | 6 | 照合の行に `follow`(ADR 0006)が来ているロックで、支えが来なくなってから黒に戻すまで。支えは、`follow` にロック中の曲がいまの位置から 1 秒以内・`hits` が `--lose-hits` 以上で出ていること |
+| `--lose-hits` | 2 | 支えとみなす `hits`。`follow` が来ているロックでは、直近 1 秒以内に支えがあれば、同じ曲の別の位置には取り直さない |
+| `--lose-zero-sec` | 3 | `follow` が来ているロックで、`hits` が 1 以上のものが来なくなってから黒に戻すまで |
+| `--lose-hold-sec` | 4 | 上の 2 つで外すときでも、直近 1 秒以内に別の曲が第 1 候補(確信度 `--lose-hold-theta` 以上)に出ていれば、越えてからこの秒数までは外すのを待つ。0 で待たない |
+| `--lose-hold-theta` | 6 | 候補待ちで見る、別の曲の第 1 候補の確信度 |
+| `--lose-cands-sec` | 2 | `follow` が一度も来ていないロックで、ロック中の曲がどの候補にも出なくなってから黒に戻すまで(`follow` を書かない照合の側と、`score`・`play` の結果のファイルはこちら) |
 | `--intervals` / `--interval` | off,15,30 / off | 再解析の間隔(`play` はキー 1/2/3 でも切り替え) |
 | `--reanalysis-n` | 1 | 再解析に使う結果の数。1 = その時点の結果をそのまま。N = 直近 N 個の中央値 |
 | `--settle-n` | 1 | ロック直後の速度更新に使う結果の数。1 = その時点の第 1 候補。N = ロック後の直近 N 個の中央値 |
-| `--lose-theta` | `--theta` と同じ | 外すときの確信度(低くするとヒステリシス) |
+| `--lose-theta` | `--theta` と同じ | 候補でロック中の曲を支持とみなす確信度(低くするとヒステリシス)。`follow` が来ているロックでも、その行の `follow` にロック中の曲がなければ、この判定で支えと `hits` 1 以上を決める |
 | `--absorb-sec` | 1.0 | 補正の差を吸収する時間(0 = 飛ばす) |
 | `--absorb-max-ms` | 300 | 吸収する差の上限。越えたら飛ばす |
 | `--fade-sec` | 0.5 | フェードイン・アウト |
@@ -226,7 +231,7 @@ cmd.exe なら `feed ... | sync-playback.exe live ...` のパイプでも動く�
 「間隔」はフレームの始まりの間隔(画面の更新の速さ)、「処理」は 1 フレームの処理(表示の待ちを除く)、「間に合わない」は間隔がリフレッシュの 1.5 倍を超えたフレーム、
 「デコード待ち」はデコードが間に合わず同じ絵を出した回数(動画の 1 フレームにつき 1 回)。同じ値を state の `output` にも入れる(`frame_ms_p95` など。control-protocol.md)。
 
-live の既定(003 の数値で推した値。引数で変えられる):`--theta 8 --lose-theta 5 --lose-sec 3 --settle-n 5 --reanalysis-n 5 --interval 15 --absorb-sec 2 --fade-sec 0.5`。
+live の既定(003 の数値で推した値。`--lose-sec` から `--lose-hold-theta` までは ADR 0006 の値。引数で変えられる):`--theta 8 --lose-theta 5 --lose-cands-sec 3 --lose-sec 6 --lose-hits 2 --lose-zero-sec 3 --lose-hold-sec 4 --lose-hold-theta 6 --settle-n 5 --reanalysis-n 5 --interval 15 --absorb-sec 2 --fade-sec 0.5`。
 
 | キー | 動き |
 |---|---|
