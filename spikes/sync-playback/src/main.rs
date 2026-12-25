@@ -10,6 +10,7 @@ mod play;
 mod perf;
 mod player;
 mod score;
+mod screen;
 mod sync;
 mod tempo;
 mod winproc;
@@ -36,7 +37,7 @@ live:
   --list-displays       ディスプレイの一覧を出して終わる
   --status              状態の文字を最初から出す(既定は隠す。H キーで出し入れ)
   --stale-sec 3         照合の行がこの秒数来なければ汎用素材に戻す
-  --from-cmd <コマンド> 照合の側を cmd.exe /c で起動し、その標準出力を読む(PowerShell のパイプは使えない。README)
+  --from-cmd <コマンド> 照合の側を cmd.exe /c(Windows 以外では /bin/sh -c)で起動し、その標準出力を読む(PowerShell のパイプは使えない。README)
   --exit-after 秒       この秒数で自動的に閉じる
   --latency-ms 0        遅延補正
   --control-port N      UI との制御の口(127.0.0.1。0 なら空きを選び CONTROL_PORT=<番号> を標準エラーに書く。008)

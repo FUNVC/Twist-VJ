@@ -374,14 +374,24 @@ impl Supervisor {
         bg::send(Bg::EnginePort(port, pport));
         let o = &self.opts;
         let data = crate::config::data_dir();
-        // 照合の側の起動コマンドは .cmd に書く(空白や日本語を含むパスの引用符が崩れないように)
-        let cmd_path = data.join("run_matcher.cmd");
+        // 照合の側の起動コマンドはファイルに書く(空白や日本語を含むパスの引用符が崩れないように)
+        let cmd_path = data.join(if cfg!(windows) { "run_matcher.cmd" } else { "run_matcher.sh" });
         // 音声入力は名前で、環境変数 MATCHER_DEVICE で渡す(.cmd に書くと日本語や記号が崩れることがある)
         let mut dev = String::new();
         // 確かめるとき用(例:--simulate <wav>)
         if let Ok(extra) = std::env::var("ENGINE_MATCHER_ARGS") {
             dev = format!(" {extra}");
         }
+        #[cfg(not(windows))]
+        let body = format!(
+            "export FFMPEG={}\nexec {} {}{} 2>{}\n",
+            sh_quote(&o.ffmpeg),
+            sh_quote(&o.matcher),
+            sh_quote(&o.library),
+            dev,
+            sh_quote(&data.join("matcher.log"))
+        );
+        #[cfg(windows)]
         let body = format!(
             "@echo off\r\nchcp 65001 >nul\r\nset FFMPEG={}\r\n\"{}\" \"{}\"{} 2>\"{}\"\r\n",
             o.ffmpeg.display(),
@@ -396,7 +406,10 @@ impl Supervisor {
         let gen = if o.generic_dir.as_os_str().is_empty() || !o.generic_dir.is_dir() { empty } else { o.generic_dir.clone() };
         let mut cmd = Command::new(&o.player);
         cmd.arg("live").arg(&gen).arg("--display").arg(o.display.to_string());
+        #[cfg(windows)]
         cmd.arg("--from-cmd").arg(format!("\"{}\"", cmd_path.display()));
+        #[cfg(not(windows))]
+        cmd.arg("--from-cmd").arg(format!("exec /bin/sh {}", sh_quote(&cmd_path)));
         cmd.arg("--control-port").arg(port.to_string());
         cmd.arg("--preview-port").arg(pport.to_string());
         cmd.arg("--latency-ms").arg(o.latency_ms.to_string());
@@ -485,7 +498,7 @@ fn swap_dir(new: &PathBuf, dst: &PathBuf) {
     bg::send(Bg::Conn(Conn::Failed("照合データを差し替えられません(使用中)。前のデータで起動します".into())));
 }
 
-/// UI が落ちても道連れにならないように起動する(Windows:別のコンソール・ジョブから離す)
+/// UI が落ちても道連れにならないように起動する(Windows:別のコンソール・ジョブから離す。それ以外:別のプロセスグループにする)
 #[cfg(windows)]
 pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<Child> {
     use std::os::windows::process::CommandExt;
@@ -504,7 +517,13 @@ pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<Child> {
 
 #[cfg(not(windows))]
 pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<Child> {
-    cmd.spawn()
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0).spawn()
+}
+
+#[cfg(not(windows))]
+fn sh_quote(p: &std::path::Path) -> String {
+    format!("'{}'", p.display().to_string().replace('\'', "'\\''"))
 }
 
 /// コンソールを出さずに短い補助プロセスを起動する
