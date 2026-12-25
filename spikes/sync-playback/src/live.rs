@@ -15,6 +15,7 @@ use crate::decoder::Decoder;
 use crate::perf::{Perf, StallMark};
 use crate::play::{draw_text, OV_LINES, OV_SCALE};
 use crate::player::{Player, PlayerCfg};
+use crate::screen;
 use crate::sync::{Event, LockKind, Params};
 use crate::tempo::{Reading, Tempo, TestTempo};
 use serde::Deserialize;
@@ -41,7 +42,7 @@ pub struct LiveCfg {
     pub latency_ms: f64,
     pub show_status: bool,
     pub stale_sec: f64,
-    /// 照合の側をこのコマンドラインで起動し(cmd.exe /c)、その標準出力を読む。PowerShell のパイプを使わないため
+    /// 照合の側をこのコマンドラインで起動し(cmd.exe /c。Windows 以外では /bin/sh -c)、その標準出力を読む。PowerShell のパイプを使わないため
     pub from_cmd: Option<String>,
     /// 008:制御の口(127.0.0.1)。0 なら空きを選ぶ
     pub control_port: Option<u16>,
@@ -702,13 +703,12 @@ impl App {
             None => c.window.current_monitor(),
         };
         if fullscreen {
-            c.window.set_fullscreen(Some(Fullscreen::Borderless(mon)));
+            screen::enter(&c.window, mon);
             c.window.set_cursor_visible(false);
         } else {
-            c.window.set_fullscreen(None);
+            screen::leave(&c.window);
             if let Some(m) = mon {
-                let p = m.position();
-                c.window.set_outer_position(winit::dpi::PhysicalPosition::new(p.x + 40, p.y + 40));
+                screen::place(&c.window, &m, 40);
             }
             c.window.set_cursor_visible(true);
         }
@@ -750,7 +750,7 @@ impl App {
                 "h" | "H" | "s" | "S" => self.cfg.show_status = !self.cfg.show_status,
                 "f" | "F" => {
                     if let Some(g) = &self.comp {
-                        let fs = g.window.fullscreen().is_none();
+                        let fs = !screen::is_full(&g.window);
                         self.set_fullscreen(None, fs);
                     }
                 }
@@ -1528,7 +1528,7 @@ impl App {
                 let sz = c.window.inner_size();
                 let cur = c.window.current_monitor();
                 let disp = cur.and_then(|cm| self.monitors.iter().position(|m| *m == cm));
-                (sz.width, sz.height, disp, c.window.fullscreen().is_some())
+                (sz.width, sz.height, disp, screen::is_full(&c.window))
             }
             None => (0, 0, None, false),
         };
@@ -1620,7 +1620,7 @@ impl ApplicationHandler for App {
         let monitors: Vec<_> = el.available_monitors().collect();
         for (i, m) in monitors.iter().enumerate() {
             let s = m.size();
-            eprintln!("ディスプレイ {i}: {} {}x{}", m.name().unwrap_or_default(), s.width, s.height);
+            eprintln!("ディスプレイ {i}: {} {}x{}", screen::name(m), s.width, s.height);
         }
         if self.cfg.list_displays {
             el.exit();
@@ -1630,7 +1630,7 @@ impl ApplicationHandler for App {
             let d: Vec<Value> = monitors
                 .iter()
                 .enumerate()
-                .map(|(i, m)| json!({"index": i, "name": m.name().unwrap_or_default(), "width": m.size().width, "height": m.size().height}))
+                .map(|(i, m)| json!({"index": i, "name": screen::name(m), "width": m.size().width, "height": m.size().height}))
                 .collect();
             c.set_hello(json!({"type": "hello", "protocol": 1, "displays": d}).to_string());
         }
@@ -1638,6 +1638,7 @@ impl ApplicationHandler for App {
         let mut attrs = Window::default_attributes()
             .with_title("sync-playback live")
             .with_inner_size(winit::dpi::LogicalSize::new(self.w as f64 / 1.5, self.h as f64 / 1.5));
+        let mut full_on = None;
         if !self.cfg.window {
             let mon = match self.cfg.display {
                 Some(i) => monitors.get(i).cloned().or_else(|| {
@@ -1646,7 +1647,11 @@ impl ApplicationHandler for App {
                 }),
                 None => None,
             };
-            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(mon.or_else(|| el.primary_monitor()))));
+            full_on = mon.or_else(|| el.primary_monitor());
+            // macOS では窓を作ったあとに screen::enter で覆う
+            if !cfg!(target_os = "macos") {
+                attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(full_on.clone())));
+            }
         }
         let window = match el.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -1657,6 +1662,9 @@ impl ApplicationHandler for App {
             }
         };
         if !self.cfg.window {
+            if cfg!(target_os = "macos") {
+                screen::enter(&window, full_on);
+            }
             window.set_cursor_visible(false);
         }
         let ov_h = OV_LINES * (8 * OV_SCALE + 4) + 8;
@@ -1768,6 +1776,7 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
         mpsc::channel().1
     } else if let Some(cmdline) = &cfg.from_cmd {
         eprintln!("照合の側を起動: {cmdline}");
+        #[cfg(windows)]
         let mut c = std::process::Command::new("cmd.exe");
         #[cfg(windows)]
         {
@@ -1778,7 +1787,13 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
             c.creation_flags(CREATE_NO_WINDOW);
         }
         #[cfg(not(windows))]
-        c.arg("/c").arg(cmdline);
+        let mut c = std::process::Command::new("/bin/sh");
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::process::CommandExt;
+            // 終わるときに子孫ごと止められるよう、別のプロセスグループにする
+            c.arg("-c").arg(cmdline).process_group(0);
+        }
         match c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).spawn() {
             Ok(mut ch) => {
                 let out = ch.stdout.take().unwrap();
@@ -1857,9 +1872,16 @@ pub fn run(params: Params, mut pcfg: PlayerCfg, cfg: LiveCfg) -> Result<(), Stri
     };
     let r = el.run_app(&mut app).map_err(|e| format!("event loop: {e}"));
     if let Some(mut c) = child {
-        // cmd.exe の子(照合の側)も止める
+        // シェルの子(照合の側)も止める
+        #[cfg(windows)]
         let mut k = std::process::Command::new("taskkill");
-        k.args(["/PID", &c.id().to_string(), "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        k.args(["/PID", &c.id().to_string(), "/T", "/F"]);
+        #[cfg(not(windows))]
+        let mut k = std::process::Command::new("/bin/kill");
+        #[cfg(not(windows))]
+        k.args(["-KILL", "--", &format!("-{}", c.id())]);
+        k.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

@@ -72,7 +72,7 @@ pub fn library_files(lib: &Path) -> Vec<String> {
     arr.iter().filter_map(|x| x.get("path").and_then(|p| p.as_str()).map(|p| p.to_string())).collect()
 }
 
-/// 音声入力の機器(matcher-live.exe --list-devices の 1 行)
+/// 音声入力の機器(matcher-live --list-devices の 1 行)
 #[derive(Debug, Clone, PartialEq)]
 pub struct Device {
     pub name: String,
@@ -162,34 +162,77 @@ pub fn input_from_log(log: &Path, since: std::time::SystemTime) -> Option<(Strin
     name.map(|n| (n, fell))
 }
 
-/// PowerShell のダイアログでフォルダ・ファイルを選ぶ(新しいソフトを入れずに済ませる)
+/// PowerShell のダイアログ(新しいソフトを入れずに済ませる)
+#[cfg(windows)]
+fn picker(purpose: &str, folder: bool, start: &str) -> Command {
+    let start = start.replace('\'', "''");
+    let script = if folder {
+        format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; \
+             if('{start}' -and (Test-Path '{start}')){{$d.SelectedPath='{start}'}}; \
+             $t=New-Object System.Windows.Forms.Form -Property @{{TopMost=$true}}; \
+             if($d.ShowDialog($t) -eq 'OK'){{[Console]::OutputEncoding=[Text.Encoding]::UTF8; $d.SelectedPath}}"
+        )
+    } else {
+        let filter = if purpose.starts_with("clips:") {
+            "動画と画像|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.png;*.jpg;*.jpeg;*.webp;*.bmp|動画|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v|画像|*.png;*.jpg;*.jpeg;*.webp;*.bmp|すべて|*.*"
+        } else {
+            "セット|*.json|すべて|*.*"
+        };
+        format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect=$true; \
+             $d.Filter='{filter}'; \
+             if('{start}' -and (Test-Path '{start}')){{$d.InitialDirectory='{start}'}}; \
+             $t=New-Object System.Windows.Forms.Form -Property @{{TopMost=$true}}; \
+             if($d.ShowDialog($t) -eq 'OK'){{[Console]::OutputEncoding=[Text.Encoding]::UTF8; $d.FileNames}}"
+        )
+    };
+    let mut c = Command::new("powershell.exe");
+    c.args(["-NoProfile", "-STA", "-Command", &script]).stdin(Stdio::null()).stderr(Stdio::null());
+    c
+}
+
+/// AppleScript のダイアログ。キャンセルすると osascript は何も出さずに終わる
+#[cfg(not(windows))]
+fn picker(purpose: &str, folder: bool, start: &str) -> Command {
+    const SCRIPT: &str = r#"on run argv
+    set startDir to item 1 of argv
+    set pickKind to item 2 of argv
+    if startDir is "" then set startDir to POSIX path of (path to home folder)
+    set startAt to POSIX file startDir
+    activate
+    if pickKind is "folder" then
+        set picked to {choose folder default location startAt}
+    else if pickKind is "clips" then
+        set picked to choose file of type {"public.movie", "public.image", "mkv", "webm", "avi"} default location startAt with multiple selections allowed
+    else
+        set picked to choose file of type {"json"} default location startAt with multiple selections allowed
+    end if
+    set out to ""
+    repeat with f in picked
+        set out to out & POSIX path of f & linefeed
+    end repeat
+    return out
+end run"#;
+    let kind = if folder {
+        "folder"
+    } else if purpose.starts_with("clips:") {
+        "clips"
+    } else {
+        "set"
+    };
+    // ないフォルダーを渡すとダイアログが開かずに失敗する
+    let start = if Path::new(start).is_dir() { start } else { "" };
+    let mut c = Command::new("/usr/bin/osascript");
+    c.args(["-e", SCRIPT, start, kind]).stdin(Stdio::null()).stderr(Stdio::null());
+    c
+}
+
+/// OS のダイアログでフォルダ・ファイルを選ぶ
 pub fn pick(purpose: &str, folder: bool, start: &str) {
     let purpose = purpose.to_string();
-    let start = start.replace('\'', "''");
+    let mut c = picker(&purpose, folder, start);
     std::thread::spawn(move || {
-        let script = if folder {
-            format!(
-                "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; \
-                 if('{start}' -and (Test-Path '{start}')){{$d.SelectedPath='{start}'}}; \
-                 $t=New-Object System.Windows.Forms.Form -Property @{{TopMost=$true}}; \
-                 if($d.ShowDialog($t) -eq 'OK'){{[Console]::OutputEncoding=[Text.Encoding]::UTF8; $d.SelectedPath}}"
-            )
-        } else {
-            let filter = if purpose.starts_with("clips:") {
-                "動画と画像|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.png;*.jpg;*.jpeg;*.webp;*.bmp|動画|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v|画像|*.png;*.jpg;*.jpeg;*.webp;*.bmp|すべて|*.*"
-            } else {
-                "セット|*.json|すべて|*.*"
-            };
-            format!(
-                "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect=$true; \
-                 $d.Filter='{filter}'; \
-                 if('{start}' -and (Test-Path '{start}')){{$d.InitialDirectory='{start}'}}; \
-                 $t=New-Object System.Windows.Forms.Form -Property @{{TopMost=$true}}; \
-                 if($d.ShowDialog($t) -eq 'OK'){{[Console]::OutputEncoding=[Text.Encoding]::UTF8; $d.FileNames}}"
-            )
-        };
-        let mut c = Command::new("powershell.exe");
-        c.args(["-NoProfile", "-STA", "-Command", &script]).stdin(Stdio::null()).stderr(Stdio::null());
         let paths = hidden(&mut c)
             .output()
             .map(|o| {

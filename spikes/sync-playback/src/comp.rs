@@ -157,6 +157,7 @@ impl Comp {
         let order: Vec<wgpu::Backends> = match std::env::var("WGPU_BACKEND").ok().as_deref() {
             Some("vulkan") => vec![wgpu::Backends::VULKAN],
             Some("dx12") => vec![wgpu::Backends::DX12],
+            _ if cfg!(target_os = "macos") => vec![wgpu::Backends::METAL],
             _ => vec![wgpu::Backends::DX12, wgpu::Backends::VULKAN],
         };
         let mut errs = Vec::new();

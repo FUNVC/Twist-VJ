@@ -41,4 +41,4 @@ MV のフォルダの中身を変えると、次の起動時に照合データ�
 ■ ライセンス
 GPL-3.0(LICENSE.txt)。同梱の ffmpeg.exe は FFmpeg プロジェクトのもので、GPL で配布されています
 (https://ffmpeg.org/ 、ビルド: https://www.gyan.dev/ffmpeg/builds/)。
-ソース: https://github.com/usamimi39/vj
+ソース: https://github.com/FUNVC/Twist-VJ
