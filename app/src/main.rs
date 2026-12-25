@@ -218,6 +218,25 @@ fn find_ffmpeg(dir: &Path) -> PathBuf {
     bundled
 }
 
+/// メニューの「終了」(⌘Q)を、窓を閉じる操作に変える。そのままだと、終了の確認を通らずに操作画面だけが終わる。
+/// winit がメニューを作ったあと(窓が開いたあと)に、メインスレッドで呼ぶ
+#[cfg(target_os = "macos")]
+fn quit_through_close() {
+    use objc2::sel;
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::MainThreadMarker;
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(menu) = (unsafe { NSApplication::sharedApplication(mtm).mainMenu() }) else { return };
+    for top in unsafe { menu.itemArray() }.iter() {
+        let Some(sub) = (unsafe { top.submenu() }) else { continue };
+        for item in unsafe { sub.itemArray() }.iter() {
+            if unsafe { item.action() } == Some(sel!(terminate:)) {
+                unsafe { item.setAction(Some(sel!(performClose:))) };
+            }
+        }
+    }
+}
+
 impl Paths {
     fn new(a: &Args) -> Self {
         let dir = a.bin_dir.clone().unwrap_or_else(|| {
@@ -414,6 +433,7 @@ pub struct App {
     /// 012:--test-tempo の進み
     pub test_tempo_step: usize,
     pub closing: bool,
+    pub ffmpeg_missing: bool,
     pub started: Instant,
     pub shot_requested: bool,
     pub modifiers: keyboard::Modifiers,
@@ -429,6 +449,7 @@ impl App {
     fn boot(args: Args) -> (Self, Task<Msg>) {
         let mut cfg = Config::load();
         let paths = Paths::new(&args);
+        let ffmpeg_missing = !args.fake && !paths.ffmpeg.is_file();
         let mut set_path = cfg.last_set.clone().filter(|p| p.is_file()).unwrap_or_else(|| config::sets_dir().join("default.json"));
         let mut set = SetFile::load(&set_path).unwrap_or_default();
         if args.fake && args.screenshot.is_some() {
@@ -498,6 +519,7 @@ impl App {
             test_n: 0,
             test_tempo_step: 0,
             closing: args_show_close,
+            ffmpeg_missing,
             started: now,
             shot_requested: false,
             modifiers: keyboard::Modifiers::default(),
@@ -1115,7 +1137,11 @@ impl App {
                 }
                 window::Event::Focused => pace::set_focused(true),
                 window::Event::Unfocused => pace::set_focused(false),
-                window::Event::Opened { size, .. } => self.win_width = size.width,
+                window::Event::Opened { size, .. } => {
+                    self.win_width = size.width;
+                    #[cfg(target_os = "macos")]
+                    quit_through_close();
+                }
                 window::Event::FileDropped(p) => {
                     let target = self
                         .hover_layer
@@ -1669,6 +1695,8 @@ impl App {
         let fine = modifiers.shift();
         let m = match key.as_ref() {
             Key::Named(Named::F2) => Some(Msg::ToggleSettings),
+            // Mac のノートでは F2 に fn が要るので、macOS で設定を開く ⌘, でも開く
+            Key::Character(",") if cfg!(target_os = "macos") && modifiers.command() => Some(Msg::ToggleSettings),
             Key::Named(Named::Escape) if self.closing => Some(Msg::CloseCancel),
             Key::Named(Named::Enter) if self.closing => Some(Msg::CloseKeepEngine),
             Key::Named(Named::Enter) if pending => Some(Msg::Confirm),

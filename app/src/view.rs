@@ -423,6 +423,14 @@ fn alert_strip(app: &App) -> Option<El<'_>> {
     if let Some((e, _)) = &app.error {
         items.push((format!("⚠ {e}"), c::DANGER_DEFAULT, c::DANGER_MUTED));
     }
+    if app.ffmpeg_missing {
+        let msg = if cfg!(target_os = "macos") {
+            "✕ FFmpeg が見つかりません。ターミナルで brew install ffmpeg を実行してから、このアプリを開き直してください".to_string()
+        } else {
+            format!("✕ FFmpeg が見つかりません: {}", app.paths.ffmpeg.display())
+        };
+        items.push((msg, c::DANGER_DEFAULT, c::DANGER_MUTED));
+    }
     let (input_name, input_warn) = app.input_info();
     if let Some(w) = input_warn {
         items.push((w, c::WARNING_DEFAULT, c::WARNING_MUTED));
@@ -448,9 +456,11 @@ fn alert_strip(app: &App) -> Option<El<'_>> {
         } else if let Some(t0) = app.silent_since.filter(|t| t.elapsed().as_secs() >= 5) {
             items.push((
                 format!(
-                    "⚠ 入力「{}」から音が入っていません({} 秒)。ミキサーの出力・ケーブル・オーディオインターフェースのゲインを確かめる。別の入力なら F2 → 音声入力 で選び、「適用して起動し直す」",
+                    "⚠ 入力「{}」から音が入っていません({} 秒)。ミキサーの出力・ケーブル・オーディオインターフェースのゲインを確かめる。{}別の入力なら F2 → 音声入力 で選び、「適用して起動し直す」",
                     ellipsize(&input_name, 40),
-                    t0.elapsed().as_secs()
+                    t0.elapsed().as_secs(),
+                    // macOS はマイクが許可されていなくてもエラーにせず、無音を渡す
+                    if cfg!(target_os = "macos") { "システム設定 → プライバシーとセキュリティ → マイク で許可されているかも確かめる。" } else { "" }
                 ),
                 c::WARNING_DEFAULT,
                 c::WARNING_MUTED,

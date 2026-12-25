@@ -1,6 +1,7 @@
 #!/bin/bash
 # macOS 用の .app を作る(この Mac と同じ CPU 向け)。FFmpeg は含めない(brew install ffmpeg で入れる)。
 # 使い方: packaging/build_macos.sh <出力フォルダ>
+# 署名は ad-hoc。作り直すたびにマイクの許可を聞かれるのを避けるには、CODESIGN_IDENTITY に証明書の名前を渡す(security find-identity -v -p codesigning で調べる)
 set -euo pipefail
 OUT=${1:?使い方: packaging/build_macos.sh <出力フォルダ>}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,7 +42,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 # 中の実行ファイルを先に署名してから、全体を署名する
-for f in player matcher-live build-library; do codesign --force --sign - "$BIN/$f"; done
-codesign --force --sign - "$APP"
+SIGN="${CODESIGN_IDENTITY:--}"
+for f in player matcher-live build-library; do codesign --force --sign "$SIGN" "$BIN/$f"; done
+codesign --force --sign "$SIGN" "$APP"
 codesign --verify --strict "$APP"
 echo "$APP"

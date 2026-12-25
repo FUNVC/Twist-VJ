@@ -72,3 +72,20 @@ pub fn place(w: &Window, m: &MonitorHandle, offset: i32) {
     #[cfg(not(target_os = "macos"))]
     w.set_outer_position(winit::dpi::PhysicalPosition::new(p.x + offset, p.y + offset));
 }
+
+/// 設定の出力先に出す名前。メインスレッドで呼ぶ
+#[cfg(target_os = "macos")]
+pub fn name(m: &MonitorHandle) -> String {
+    use winit::platform::macos::MonitorHandleExtMacOS;
+    // winit の name() は「Monitor #番号」なので、システム設定と同じ名前を使う
+    let screen = m.ns_screen().and_then(|p| unsafe { p.cast::<objc2_app_kit::NSScreen>().as_ref() });
+    match screen {
+        Some(s) => unsafe { s.localizedName() }.to_string(),
+        None => m.name().unwrap_or_default(),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn name(m: &MonitorHandle) -> String {
+    m.name().unwrap_or_default()
+}

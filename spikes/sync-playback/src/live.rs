@@ -1620,7 +1620,7 @@ impl ApplicationHandler for App {
         let monitors: Vec<_> = el.available_monitors().collect();
         for (i, m) in monitors.iter().enumerate() {
             let s = m.size();
-            eprintln!("ディスプレイ {i}: {} {}x{}", m.name().unwrap_or_default(), s.width, s.height);
+            eprintln!("ディスプレイ {i}: {} {}x{}", screen::name(m), s.width, s.height);
         }
         if self.cfg.list_displays {
             el.exit();
@@ -1630,7 +1630,7 @@ impl ApplicationHandler for App {
             let d: Vec<Value> = monitors
                 .iter()
                 .enumerate()
-                .map(|(i, m)| json!({"index": i, "name": m.name().unwrap_or_default(), "width": m.size().width, "height": m.size().height}))
+                .map(|(i, m)| json!({"index": i, "name": screen::name(m), "width": m.size().width, "height": m.size().height}))
                 .collect();
             c.set_hello(json!({"type": "hello", "protocol": 1, "displays": d}).to_string());
         }
