@@ -2,7 +2,8 @@
 //! - 優先度クラス(CPU):既定は「通常より上」
 //! - 電力の調整(EcoQoS)を切る:窓が前面でない・隠れているプロセスを、Windows が省電力のために遅いコアや低いクロックで動かすことがある
 //!   (ノート PC で特に)。出力の窓は操作画面の後ろに隠れることがあるので切っておく
-//!   macOS では App Nap が同じように間引くので、その対象から外す(CPU と GPU の優先度は変えない)
+//!   macOS では App Nap が同じように間引くので、その対象から外す(CPU と GPU の優先度は変えない)。
+//!   あわせて、操作がない間もディスプレイをスリープさせない(出力が黒くなるため)
 //! - GPU の優先度:前面のアプリが GPU を優先して使うので、エンジンの GPU の優先度を「通常より上」にする(できなければそのまま)
 
 /// 優先度クラスの値(Windows の定数)
@@ -85,8 +86,9 @@ pub fn boost_self(p: &str) {
     if p != "normal" {
         // 窓が隠れたエンジンは App Nap で間引かれる。返り値を捨てると指定が解けるので、終わるまで持ち続ける
         use objc2_foundation::{ns_string, NSActivityOptions, NSProcessInfo};
-        let opt = NSActivityOptions::NSActivityUserInitiated | NSActivityOptions::NSActivityLatencyCritical;
+        // UserInitiated が止めるのは本体のスリープだけなので、ディスプレイのスリープは別に止める
+        let opt = NSActivityOptions::NSActivityUserInitiated | NSActivityOptions::NSActivityLatencyCritical | NSActivityOptions::NSActivityIdleDisplaySleepDisabled;
         std::mem::forget(unsafe { NSProcessInfo::processInfo().beginActivityWithOptions_reason(opt, ns_string!("video output")) });
-        eprintln!("優先度: {p}(App Nap の対象から外す)");
+        eprintln!("優先度: {p}(App Nap の対象から外す。ディスプレイをスリープさせない)");
     }
 }
