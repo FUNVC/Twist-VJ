@@ -1,8 +1,10 @@
 //! 照合器の候補から曲の直線を拾って追い、直線ごとに「直近の一致数」を数える(ADR 0006 の 1〜3)。
 //!
 //! - 追い始め: 第 1 候補が同じ曲・同じ位置(前の時点の推定を速度で進めた位置から START_TOL 秒以内)で 2 時点続いたとき。
-//!   同じ曲で SAME_TOL 秒以内の直線を既に追っていれば増やさない。追うのは新しいものから MAX_LINES 本まで
-//! - 置き換え: 上位 3 候補に、同じ曲で直線のいまの位置から SAME_TOL 秒以内のものがあれば、直線をその候補のものにする
+//!   同じ曲で SAME_TOL 秒以内の直線を既に追っていれば増やさない。追うのは MAX_LINES 本まで。
+//!   超えるときは、いまの hits が少ない直線、同じなら hits が 1 以上だった時点が少ない直線、それも同じなら古い直線をやめる
+//! - 置き換え: 上位 3 候補に、同じ曲で直線のいまの位置から SAME_TOL 秒以内のものがあり、その候補の直線の hits が
+//!   いまの直線の hits 以上なら、直線をその候補のものにする
 //! - 数え方: 入力の直近 DET_WIN 秒のピーク対を直線の速度の仮説 alpha でハッシュにし、その曲のピーク対から引く。
 //!   原曲フレームが直線から ±HIT_TOL フレーム以内なら一致。一致のあった入力側アンカー(重複は 1 つ)のうち、
 //!   直近 RECENT_SEC 秒のものの数が hits
@@ -45,6 +47,7 @@ pub struct Follow {
 /// 曲のピーク対((ハッシュ, 原曲フレーム) の順)
 type SongPairs = Arc<Vec<(u32, u32)>>;
 
+#[derive(Clone)]
 struct Line {
     song: usize,
     /// 原曲フレーム = a + b × 入力フレーム
@@ -55,6 +58,10 @@ struct Line {
     pairs: Option<SongPairs>,
     /// 最後に hits が 1 以上だった時点 [フレーム]
     last_hit: f64,
+    /// いまの時点の hits
+    hits: usize,
+    /// hits が 1 以上だった時点の数
+    n_hit: u32,
 }
 
 impl Line {
@@ -93,12 +100,29 @@ impl Follower {
         peaks: &[Peak],
         now_frame: f64,
     ) -> io::Result<Vec<Follow>> {
-        for l in self.lines.iter_mut() {
+        let det_from = (now_frame - DET_WIN / FRAME_SEC).floor() as i64;
+        self.pairs.clear();
+        make_pairs(peaks, DT_MAX_QUERY, Some((det_from, i64::MAX)), &mut self.pairs);
+
+        let mut lines = std::mem::take(&mut self.lines);
+        for l in lines.iter_mut() {
+            l.hits = self.count(l, now_frame);
             let p = l.pos(now_frame);
             if let Some(e) = est.iter().take(N_CANDS).find(|e| e.song == l.song && (e.pos - p).abs() <= SAME_TOL) {
-                (l.a, l.b, l.alpha) = (e.a, e.b, alpha_of(e.hyp));
+                // 雑音の中の候補は直線がずれていることがある。一致が減る候補には置き換えない
+                let cand = Line { a: e.a, b: e.b, alpha: alpha_of(e.hyp), pairs: l.pairs.clone(), ..*l };
+                let hits = self.count(&cand, now_frame);
+                if hits >= l.hits {
+                    *l = Line { hits, ..cand };
+                }
+            }
+            if l.hits > 0 {
+                l.last_hit = now_frame;
+                l.n_hit += 1;
             }
         }
+        self.lines = lines;
+
         let mut err = None;
         if let Some(e) = est.first() {
             let steady = self.prev.is_some_and(|(s, pos, speed, f)| {
@@ -108,10 +132,15 @@ impl Follower {
             if steady && !tracked {
                 match self.song_pairs(e.song) {
                     Ok(pairs) => {
-                        self.lines.push(Line { song: e.song, a: e.a, b: e.b, alpha: alpha_of(e.hyp), pairs, last_hit: now_frame });
-                        if self.lines.len() > MAX_LINES {
-                            self.lines.remove(0);
+                        let mut l = Line { song: e.song, a: e.a, b: e.b, alpha: alpha_of(e.hyp), pairs, last_hit: now_frame, hits: 0, n_hit: 0 };
+                        l.hits = self.count(&l, now_frame);
+                        if self.lines.len() >= MAX_LINES {
+                            // 鳴っている曲の直線を残す: いま一致が少ないもの、同じならこれまで一致した時点が少ないもの、
+                            // それも同じなら古いものをやめる
+                            let i = (0..self.lines.len()).min_by_key(|&i| (self.lines[i].hits, self.lines[i].n_hit)).unwrap();
+                            self.lines.remove(i);
                         }
+                        self.lines.push(l);
                     }
                     Err(x) => err = Some(x),
                 }
@@ -121,23 +150,8 @@ impl Follower {
             self.prev = None;
         }
 
-        let det_from = (now_frame - DET_WIN / FRAME_SEC).floor() as i64;
-        self.pairs.clear();
-        make_pairs(peaks, DT_MAX_QUERY, Some((det_from, i64::MAX)), &mut self.pairs);
-        let mut out = Vec::new();
-        let mut keep = Vec::new();
-        for mut l in std::mem::take(&mut self.lines) {
-            let hits = self.count(&l, now_frame);
-            if hits > 0 {
-                l.last_hit = now_frame;
-            }
-            if (now_frame - l.last_hit) * FRAME_SEC >= DROP_SEC {
-                continue;
-            }
-            out.push(Follow { song: l.song, pos: l.pos(now_frame), speed: l.b, hits });
-            keep.push(l);
-        }
-        self.lines = keep;
+        self.lines.retain(|l| (now_frame - l.last_hit) * FRAME_SEC < DROP_SEC);
+        let out = self.lines.iter().map(|l| Follow { song: l.song, pos: l.pos(now_frame), speed: l.b, hits: l.hits }).collect();
         match err {
             Some(e) => Err(e),
             None => Ok(out),
@@ -340,6 +354,28 @@ mod tests {
         let far = est(0, near.a + 0.02 * t3 + 1.1 * SEC, t3);
         let fl = step(&mut f, &[far], &[], t3);
         assert_eq!(fl[0].speed, 1.02);
+    }
+
+    #[test]
+    fn keeps_the_line_with_hits_and_the_better_candidate() {
+        let h = anchor_hash();
+        let (a, now) = (1000.0, 2000.0);
+        let anchors = [1800, 1900];
+        let song: Vec<(u32, u32)> = anchors.iter().map(|&t| (h, (a as i64 + t) as u32)).collect();
+        let mut f = Follower::new(PairSource::Library(lib_of(&[song, vec![], vec![], vec![]])));
+        start(&mut f, 0, a, now);
+        assert_eq!(step(&mut f, &[], &peaks_at(&anchors), now)[0].hits, 2);
+        // 0.1 秒ずれた候補は一致が 0 になるので、置き換えない
+        let fl = step(&mut f, &[est(0, a + 0.1 * SEC, now)], &peaks_at(&anchors), now);
+        assert!((fl[0].pos - frame_to_sec(a + now)).abs() < 1e-9);
+        assert_eq!(fl[0].hits, 2);
+        // 一致のない直線を 2 本追い始めても、一致のある古い直線は残る
+        for song in [1, 2, 3] {
+            step(&mut f, &[est(song, 0.0, now)], &peaks_at(&anchors), now);
+            step(&mut f, &[est(song, 0.0, now)], &peaks_at(&anchors), now);
+        }
+        let fl = step(&mut f, &[], &peaks_at(&anchors), now);
+        assert_eq!(fl.iter().map(|x| x.song).collect::<Vec<_>>(), vec![0, 3]);
     }
 
     #[test]
