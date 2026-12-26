@@ -9,7 +9,11 @@
 //! 出力(標準出力。docs/tasks/005-live-quick-build.md の「プロセス間の約束」):
 //!   {"t": 入力開始からの秒, "epoch": その最後のサンプルがマイクに入った UNIX 秒,
 //!    "cands": [{"song", "file", "pos", "speed", "conf"}, ...最大 3],
+//!    "follow": [{"song", "file", "pos", "speed", "hits"}, ...最大 2],
 //!    "tempo": {"bpm", "beat_epoch", "conf"} または null}
+//!   follow は追っている曲の直線(docs/architecture/adr/0006-unlock-by-following-locked-song.md、matcher::Follower)。
+//!   song と file は cands と同じ、pos はその行の時点の原曲の位置 [s]、speed は直線の速度、hits は直近の一致数(整数)。
+//!   追っている直線がなければ []。32 ビットの照合データで pairs.bin がなければ、follow の項目そのものを書かない
 //!   tempo は docs/architecture/control-protocol.md の「追加 v1.1」。照合が当たっているかに関係なく常に解析する
 //!   (matcher::TempoTracker)。beat_epoch は拍の頭の 1 つ(その行の最後のサンプル以前で最も新しいもの)の音の位置を
 //!   epoch と同じ直線で UNIX 秒に直したもの。決まるまで(最初の 3〜5 秒)と長い無音のあとは null。
@@ -35,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use matcher::dsp::Resampler;
-use matcher::{Library, Method, StreamingMatcher, TempoTracker, SR};
+use matcher::{Follower, HashKind, Library, Method, PairSource, PairsFile, StreamingMatcher, TempoTracker, SR};
 
 fn log(msg: &str) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -116,6 +120,8 @@ struct Engine {
     matcher: StreamingMatcher,
     /// テンポの解析(照合と同じ音を同じ順に入れる。照合器と一緒に作り直す)
     tempo: TempoTracker,
+    /// 曲の直線を追う(照合器と一緒に作り直す)。None なら follow を書かない
+    follower: Option<Follower>,
     /// matcher を作り直したときの時刻のずれ
     t_base: f64,
     pending: Vec<f32>,
@@ -127,10 +133,11 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(lib: Arc<Library>, method: Method, chunk: f64) -> Self {
+    fn new(lib: Arc<Library>, method: Method, chunk: f64, follower: Option<Follower>) -> Self {
         Self {
             matcher: StreamingMatcher::new(lib.clone(), method),
             tempo: TempoTracker::new(),
+            follower,
             lib,
             method,
             n_chunk: (chunk * SR as f64).round() as usize,
@@ -182,6 +189,28 @@ impl Engine {
                 None
             }
         };
+        let follow_json = self.follower.as_mut().map(|f| {
+            let m = &self.matcher;
+            let (fl, err) = f.update(&est, &m.hyps, m.recent_peaks(), m.now_frame());
+            if let Some(e) = err {
+                log(&format!("pairs.bin を読めない: {e}"));
+            }
+            let items: Vec<String> = fl
+                .iter()
+                .map(|x| {
+                    let s = self.lib.songs.get(x.song);
+                    format!(
+                        "{{\"song\": {}, \"file\": {}, \"pos\": {}, \"speed\": {}, \"hits\": {}}}",
+                        common::json_str(s.map(|s| s.name.as_str()).unwrap_or("")),
+                        common::json_str(s.map(|s| s.path.as_str()).unwrap_or("")),
+                        common::num(x.pos, 4),
+                        common::num(x.speed, 6),
+                        x.hits
+                    )
+                })
+                .collect();
+            format!(", \"follow\": [{}]", items.join(", "))
+        });
         let t = self.t_pushed();
         let ep = epoch_of_t(t);
         // 拍の頭の時刻は、照合と同じ時計(epoch)に、音の位置から直す(処理にかかった時間は入らない)
@@ -199,6 +228,8 @@ impl Engine {
             }
             None => "null".into(),
         };
+        // 32 ビットの確信度は、20 ビットの半分のしきい値で同じ働きになる(指示書 004)。読む側のしきい値を 1 つで済ませるため、20 ビットの尺度にそろえる
+        let scale = if self.lib.kind == HashKind::Triplet32 { 2.0 } else { 1.0 };
         let cands: Vec<String> = est
             .iter()
             .take(3)
@@ -210,7 +241,7 @@ impl Engine {
                     common::json_str(s.map(|s| s.path.as_str()).unwrap_or("")),
                     common::num(e.pos, 4),
                     common::num(e.speed, 6),
-                    common::num(e.conf, 2)
+                    common::num(e.conf * scale, 2)
                 )
             })
             .collect();
@@ -218,11 +249,12 @@ impl Engine {
         let peak = c.iter().fold(0.0f32, |p, v| p.max(v.abs())) as f64;
         let level_db = 20.0 * (peak + 1e-12).log10();
         let line = format!(
-            "{{\"t\": {}, \"epoch\": {}, \"level_db\": {}, \"cands\": [{}], \"tempo\": {}}}\n",
+            "{{\"t\": {}, \"epoch\": {}, \"level_db\": {}, \"cands\": [{}]{}, \"tempo\": {}}}\n",
             common::num(t, 4),
             ep.map(|e| format!("{e:.6}")).unwrap_or_else(|| "null".into()),
             common::num(level_db.max(-120.0), 1),
             cands.join(", "),
+            follow_json.unwrap_or_default(),
             tempo_json
         );
         let mut out = std::io::stdout().lock();
@@ -246,6 +278,9 @@ impl Engine {
     fn reset_matcher(&mut self, t_now: f64) {
         self.matcher = StreamingMatcher::new(self.lib.clone(), self.method);
         self.tempo = TempoTracker::new();
+        if let Some(f) = self.follower.as_mut() {
+            f.reset();
+        }
         self.t_base = t_now;
         self.pending.clear();
     }
@@ -784,17 +819,12 @@ fn main() {
         lib = lib.augmented(n);
     }
     log(&format!(
-        "照合データ: {} 曲、ハッシュ({} ビット){} 件、方式 {:?}、塊 {} 秒{}",
+        "照合データ: {} 曲、ハッシュ({} ビット){} 件、方式 {:?}、塊 {} 秒",
         lib.n_songs(),
         lib.kind.bits(),
         lib.n_entries(),
         method,
         chunk,
-        if lib.kind == matcher::HashKind::Triplet32 {
-            "(32 ビットのハッシュは確信度が低めに出る。しきい値は 5 くらいが 20 ビットの 10 と同じ働き)"
-        } else {
-            ""
-        }
     ));
     let missing: Vec<&str> =
         lib.songs.iter().filter(|s| !Path::new(&s.path).exists()).map(|s| s.name.as_str()).take(5).collect();
@@ -815,7 +845,22 @@ fn main() {
         stat_every: args.f64_or("stat-every", 10.0),
         duration: args.get("duration").and_then(|v| v.parse().ok()),
     };
-    let mut eng = Engine::new(Arc::new(lib), method, chunk);
+    let lib = Arc::new(lib);
+    let follower = match lib.kind {
+        HashKind::Pair20 => Some(Follower::new(PairSource::Library(lib.clone()))),
+        HashKind::Triplet32 => match PairsFile::open(&libdir, lib.n_songs()) {
+            Ok(Some(f)) => Some(Follower::new(PairSource::File(f))),
+            Ok(None) => {
+                log("照合データに pairs.bin がないので、曲の直線を追わない(follow を書かない)");
+                None
+            }
+            Err(e) => {
+                log(&format!("pairs.bin を読めないので、曲の直線を追わない(follow を書かない): {e}"));
+                None
+            }
+        },
+    };
+    let mut eng = Engine::new(lib, method, chunk, follower);
     if let Some(sim) = args.get("simulate") {
         run_simulate(Path::new(sim), args.get("limit").and_then(|v| v.parse().ok()), &o, &mut eng);
     } else {

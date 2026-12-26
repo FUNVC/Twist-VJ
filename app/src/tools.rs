@@ -5,8 +5,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// 照合データを作る。出来たら tmp → 本番の場所に差し替える(差し替えはエンジンを止めてから UI が行う)
-pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, mv_dir: String, out_dir: PathBuf) {
+/// 照合データを作る。reuse があれば、変わっていない MV は前の照合データを使い回す。出来たら tmp → 本番の場所に差し替える(差し替えはエンジンを止めてから UI が行う)
+pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, mv_dir: String, reuse: Option<PathBuf>, out_dir: PathBuf) {
     std::thread::spawn(move || {
         let total = crate::config::list_videos(&mv_dir).len();
         bg::send(Bg::Library(LibEvent::Started { total }));
@@ -18,6 +18,9 @@ pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, mv_dir: String, out_dir:
         let run = |json: bool| -> (bool, usize, String) {
             let mut c = Command::new(&builder);
             c.arg(&mv_dir).arg(&out_dir);
+            if let Some(d) = &reuse {
+                c.arg("--reuse").arg(d);
+            }
             if json {
                 c.arg("--json");
             }

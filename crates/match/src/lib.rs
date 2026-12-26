@@ -15,12 +15,14 @@
 //! ```
 
 pub mod dsp;
+pub mod follow;
 pub mod library;
 pub mod matcher;
 pub mod peaks;
 pub mod tempo;
 
-pub use library::{build_song_hashes, Library, SongHashes, SongInfo};
+pub use follow::{Follow, Follower, PairSource};
+pub use library::{build_song_hashes, Library, PairsFile, SongHashes, SongInfo};
 pub use matcher::{hypotheses, Estimate, Hypothesis, Method, StreamingMatcher, Timing};
 pub use peaks::{frame_to_sec, sec_to_frame, HashKind, SR};
 pub use tempo::{TempoEstimate, TempoTracker};

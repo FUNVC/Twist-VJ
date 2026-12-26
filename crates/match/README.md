@@ -11,7 +11,7 @@ cargo test -p matcher
 cargo build --release -p matcher --examples
 
 # 照合データの作成(MV の音声を ffmpeg.exe で取り出す。ffmpeg は PATH か環境変数 FFMPEG)
-cargo run --release -p matcher --example build_library -- <MVフォルダ> <照合データのフォルダ> [--exclude ファイル名の一部] [--hash 20|32]
+cargo run --release -p matcher --example build_library -- <MVフォルダ> <照合データのフォルダ> [--exclude ファイル名の一部] [--hash 20|32] [--reuse 前の照合データ]
 
 # ファイルで照合(001 の run_match.py と同じ形の jsonl。score.py でそのまま採点できる)
 cargo run --release -p matcher --example run_match -- <照合データのフォルダ> <テスト音声.wav> <結果.jsonl> [--method A|AB|ABC] [--augment 曲数] [--limit 秒]
@@ -54,7 +54,7 @@ cargo run --release -p matcher --example tempo_scan -- <テスト音声> [--out 
 
 ## ハッシュの種類(`build_library --hash`)
 
-| | `--hash 20`(既定) | `--hash 32`(拡張) |
+| | `--hash 20`(500 曲までの既定) | `--hash 32`(それより多いときの既定) |
 |---|---|---|
 | 中身 | ピーク対 (q1 8 + dq 6 + dt 6 ビット)。001 の Python と同じ | アンカー + 相手 2 つ (q1 8 + dq2 6 + dt2 6 + dq3 6 + dt3 6 ビット)。相手はピーク対と同じ範囲から時刻の早い順に 8 個まで、その 2 つの組すべて |
 | 結果 | Python と同じ(確信度も同じ尺度) | 確信度が低めに出る。**しきい値は 10 ではなく 5 くらいが同じ働き** |
@@ -62,6 +62,7 @@ cargo run --release -p matcher --example tempo_scan -- <テスト音声> [--out 
 | 照合データ | 1 曲(3 分)あたり 約 1 MB | 約 1.9 MB |
 
 照合データのフォルダにどちらの種類かが入っているので、`run_match` と `live` は自動で合わせる。
+`live` は 32 ビットの確信度を 2 倍して書くので、読む側のしきい値は 20 ビットと同じでよい(`run_match` は元の値のまま書く)。
 
 ## 照合データの形式
 
