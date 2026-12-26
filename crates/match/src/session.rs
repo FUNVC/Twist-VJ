@@ -46,7 +46,7 @@ impl Tracker {
     fn push(&mut self, x: &[f32]) -> Step {
         let est = self.matcher.push(x);
         let m = &self.matcher;
-        let follow = self.follower.as_mut().ok().map(|f| f.update(&est, |h| m.hyps[h].alpha, m.recent_peaks(), m.now_frame()));
+        let follow = self.follower.as_mut().ok().map(|f| f.update(&est, &m.hyps, m.recent_peaks(), m.now_frame()));
         Step { est, follow }
     }
 }

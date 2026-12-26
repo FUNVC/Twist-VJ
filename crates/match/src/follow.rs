@@ -6,7 +6,7 @@
 //!   それも同じなら古い直線をやめる(追い始める直線がいちばん少なければ、追い始めない)
 //! - 置き換え: 上位 3 候補に、同じ曲で直線のいまの位置から SAME_TOL 秒以内のものがあり、その候補の直線の hits が
 //!   いまの直線の hits 以上なら、直線をその候補のものにする
-//! - 数え方: 入力の直近 DET_WIN 秒のピーク対を直線の速度の仮説 alpha でハッシュにし、その曲のピーク対から引く。
+//! - 数え方: 入力の直近 DET_WIN 秒のピーク対を直線の候補が出た仮説(テンポ倍率と音の高さのずれ)でハッシュにし、その曲のピーク対から引く。
 //!   原曲フレームが直線から ±HIT_TOL フレーム以内なら一致。一致のあった入力側アンカー(重複は 1 つ)のうち、
 //!   直近 RECENT_SEC 秒のものの数が hits
 //! - やめる: hits が 0 の状態が DROP_SEC 秒続いた直線
@@ -15,7 +15,7 @@ use std::io;
 use std::sync::Arc;
 
 use crate::library::{Library, PairsFile};
-use crate::matcher::{Estimate, DET_WIN};
+use crate::matcher::{Estimate, Hypothesis, DET_WIN};
 use crate::peaks::{frame_to_sec, hash_pair, make_pairs, HashParams, Pair, Peak, DT_MAX_QUERY, FRAME_SEC};
 
 pub const START_TOL: f64 = 0.2;
@@ -54,7 +54,8 @@ struct Line {
     /// 原曲フレーム = a + b × 入力フレーム
     a: f64,
     b: f64,
-    alpha: f64,
+    /// 候補が出た仮説のハッシュの作り方
+    hp: HashParams,
     /// File のときの曲のピーク対。同じ曲の直線どうしで共有する
     pairs: Option<SongPairs>,
     /// 最後に hits が 1 以上だった時点 [フレーム]
@@ -91,14 +92,14 @@ impl Follower {
         self.prev = None;
     }
 
-    /// 照合器の 1 時点ごとに呼ぶ。est は確信度の高い順の推定、alpha_of は仮説の番号 → テンポ倍率、
+    /// 照合器の 1 時点ごとに呼ぶ。est は確信度の高い順の推定、hyps は照合器の仮説(est の hyp で引く)、
     /// peaks は直近 DET_WIN 秒の確定したピーク(時刻順)、now_frame は現在時刻のフレーム。
     /// 戻り値は追っている直線(追い始めた順)と、pairs.bin を読めなかったときのエラー。
     /// 読めなかった曲の直線は増やさないが、追えている直線はそのまま返す
     pub fn update(
         &mut self,
         est: &[Estimate],
-        alpha_of: impl Fn(usize) -> f64,
+        hyps: &[Hypothesis],
         peaks: &[Peak],
         now_frame: f64,
     ) -> (Vec<Follow>, Option<io::Error>) {
@@ -112,7 +113,7 @@ impl Follower {
             let p = l.pos(now_frame);
             if let Some(e) = est.iter().take(N_CANDS).find(|e| e.song == l.song && (e.pos - p).abs() <= SAME_TOL) {
                 // 雑音の中の候補は直線がずれていることがある。一致が減る候補には置き換えない
-                let cand = Line { a: e.a, b: e.b, alpha: alpha_of(e.hyp), pairs: l.pairs.clone(), ..*l };
+                let cand = Line { a: e.a, b: e.b, hp: hyps[e.hyp].hp, pairs: l.pairs.clone(), ..*l };
                 let hits = self.count(&cand, now_frame);
                 if hits >= l.hits {
                     *l = Line { hits, ..cand };
@@ -134,7 +135,7 @@ impl Follower {
             if steady && !tracked {
                 match self.song_pairs(e.song) {
                     Ok(pairs) => {
-                        let mut l = Line { song: e.song, a: e.a, b: e.b, alpha: alpha_of(e.hyp), pairs, last_hit: now_frame, hits: 0, n_hit: 0 };
+                        let mut l = Line { song: e.song, a: e.a, b: e.b, hp: hyps[e.hyp].hp, pairs, last_hit: now_frame, hits: 0, n_hit: 0 };
                         l.hits = self.count(&l, now_frame);
                         self.lines.push(l);
                         if self.lines.len() > MAX_LINES {
@@ -171,14 +172,13 @@ impl Follower {
 
     /// 直線 l の hits(make_pairs の結果は self.pairs にある)
     fn count(&self, l: &Line, now_frame: f64) -> usize {
-        let hp = HashParams { alpha: l.alpha, shift: 0.0, shift_f32: true };
         let mut hit: Vec<i64> = Vec::new();
         for pr in &self.pairs {
             // make_pairs はアンカーの順に出すので、同じアンカーは続いて並ぶ
             if hit.last() == Some(&pr.t1) {
                 continue;
             }
-            let Some(h) = hash_pair(pr, &hp) else { continue };
+            let Some(h) = hash_pair(pr, &l.hp) else { continue };
             let want = l.a + l.b * pr.t1 as f64;
             let ok = match (&l.pairs, &self.src) {
                 (Some(v), _) => {
@@ -203,7 +203,7 @@ impl Follower {
 mod tests {
     use super::*;
     use crate::library::{song_pairs, PairsWriter, SongHashes, SongInfo};
-    use crate::matcher::{Method, StreamingMatcher};
+    use crate::matcher::{Method, StreamingMatcher, SEMI};
     use crate::peaks::tests::synth;
     use crate::peaks::{extract_peaks, sec_to_frame, HashKind, SR};
 
@@ -243,8 +243,14 @@ mod tests {
         Estimate { song, pos: frame_to_sec(a + now_frame), speed: 1.0, conf: 10.0, hyp: 0, a, b: 1.0 }
     }
 
+    /// 仮説 0 はそのまま、仮説 1 は入力の音の高さが 1 半音高い
+    fn hyps() -> Vec<Hypothesis> {
+        let mk = |shift: f64, kind: char| Hypothesis { alpha: 1.0, shift, kind, hp: HashParams { alpha: 1.0, shift, shift_f32: true } };
+        vec![mk(0.0, 'A'), mk(SEMI, 'B')]
+    }
+
     fn step(f: &mut Follower, est: &[Estimate], peaks: &[Peak], now_frame: f64) -> Vec<Follow> {
-        let (fl, err) = f.update(est, |_| 1.0, peaks, now_frame);
+        let (fl, err) = f.update(est, &hyps(), peaks, now_frame);
         assert!(err.is_none());
         fl
     }
@@ -282,6 +288,25 @@ mod tests {
         start(&mut f, 0, a, now);
         assert_eq!(step(&mut f, &[], &peaks_at(&[1749, 1760 + 60]), now)[0].hits, 0);
         assert_eq!(step(&mut f, &[], &peaks_at(&[1660, 1760]), now)[0].hits, 1);
+    }
+
+    #[test]
+    fn counts_hits_with_the_pitch_shift_of_the_hypothesis() {
+        let h = anchor_hash();
+        let (a, now) = (1000.0, 2000.0);
+        let anchors = [1800i64, 1900];
+        let song: Vec<(u32, u32)> = anchors.iter().map(|&t| (h, (a as i64 + t) as u32)).collect();
+        // 入力は 1 半音高い
+        let mut peaks = peaks_at(&anchors);
+        for p in peaks.iter_mut() {
+            p.logf += SEMI as f32;
+        }
+        for (hyp, want) in [(1, 2), (0, 0)] {
+            let mut f = Follower::new(PairSource::Library(lib_of(&[song.clone()])));
+            let e = Estimate { hyp, ..est(0, a, now) };
+            step(&mut f, &[e], &[], now);
+            assert_eq!(step(&mut f, &[e], &peaks, now)[0].hits, want, "仮説 {hyp}");
+        }
     }
 
     #[test]
@@ -410,8 +435,8 @@ mod tests {
         start(&mut f, 0, a, now);
         // 曲 0 を読んだあとで、ファイルを索引ごと切り詰める
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(16).unwrap();
-        f.update(&[est(1, 0.0, now)], |_| 1.0, &peaks_at(&[1900]), now);
-        let (fl, err) = f.update(&[est(1, 0.0, now)], |_| 1.0, &peaks_at(&[1900]), now);
+        f.update(&[est(1, 0.0, now)], &hyps(), &peaks_at(&[1900]), now);
+        let (fl, err) = f.update(&[est(1, 0.0, now)], &hyps(), &peaks_at(&[1900]), now);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(err.is_some());
         assert_eq!(fl.iter().map(|x| (x.song, x.hits)).collect::<Vec<_>>(), vec![(0, 1)]);
@@ -464,8 +489,8 @@ mod tests {
         for c in q.chunks(SR as usize / 2) {
             let est = m.push(c);
             let now = m.now_frame();
-            let (a, _) = by_lib.update(&est, |h| m.hyps[h].alpha, m.recent_peaks(), now);
-            let (b, err) = by_file.update(&est, |h| m.hyps[h].alpha, m.recent_peaks(), now);
+            let (a, _) = by_lib.update(&est, &m.hyps, m.recent_peaks(), now);
+            let (b, err) = by_file.update(&est, &m.hyps, m.recent_peaks(), now);
             assert!(err.is_none());
             assert_eq!(a, b);
             rows.push((m.samples_in() as f64 / SR as f64, a));
