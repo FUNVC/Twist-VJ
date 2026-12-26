@@ -1003,7 +1003,10 @@ impl App {
         } else {
             let rest = if added.len() > 3 { " ほか" } else { "" };
             let m = format!("MV を {} 曲追加しました: {}{rest}", added.len(), added[..added.len().min(3)].join("、"));
-            self.notice(m.clone());
+            // 「起動し直す」の案内などが出ていれば消さない(曲名はライブラリの欄に出る)
+            if self.notice.is_none() {
+                self.notice(m.clone());
+            }
             m
         };
         self.refresh_counts();
@@ -1801,7 +1804,8 @@ impl App {
                             if s != self.cfg.mv_dir || self.cfg.eagle.is_some() {
                                 self.cfg.mv_dir = s;
                                 self.cfg.eagle = None;
-                                if self.cfg.generic_dir.is_empty() {
+                                let set_generic = self.cfg.generic_dir.is_empty();
+                                if set_generic {
                                     self.cfg.generic_dir = self.cfg.mv_dir.clone();
                                 }
                                 self.cfg.save();
@@ -1813,6 +1817,10 @@ impl App {
                                     self.error = Some((format!("このフォルダに動画が見つかりません: {}", self.cfg.mv_dir), Instant::now()));
                                 } else {
                                     self.lib.message = format!("動画が {} 本見つかりました", self.lib.files.len());
+                                    // 照合データがまだなければ、できたときにエンジンが起動して反映される
+                                    if set_generic && !self.engine_opts().hold {
+                                        self.notice(format!("汎用素材も同じフォルダにしました(動画 {} 本)。「適用して起動し直す」で反映します", self.generic_count));
+                                    }
                                     self.rebuild_library(false);
                                 }
                             }

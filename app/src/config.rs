@@ -278,6 +278,7 @@ pub fn is_image(p: impl AsRef<Path>) -> bool {
         .unwrap_or(false)
 }
 
+/// 改行を含むパスは、build_library に渡す一覧(1 行に 1 つ)を崩すので外す
 pub fn list_videos(dir: &str) -> Vec<PathBuf> {
     fn walk(d: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(d) else { return };
@@ -287,7 +288,7 @@ pub fn list_videos(dir: &str) -> Vec<PathBuf> {
                 if depth < 8 {
                     walk(&p, depth + 1, out);
                 }
-            } else if is_video(&p) && p.is_file() {
+            } else if is_video(&p) && p.is_file() && !p.to_string_lossy().contains(['\n', '\r']) {
                 out.push(p);
             }
         }
@@ -298,4 +299,23 @@ pub fn list_videos(dir: &str) -> Vec<PathBuf> {
     }
     v.sort();
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Windows では、改行を含む名前のファイルを作れない
+    #[cfg(unix)]
+    #[test]
+    fn list_videos_skips_paths_with_line_breaks() {
+        let d = std::env::temp_dir().join(format!("list-videos-test-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("x\ny")).unwrap();
+        for n in ["a.mp4", "b\nc.mp4", "b\rc.mp4", "x\ny/d.mp4", "e.txt"] {
+            std::fs::write(d.join(n), "").unwrap();
+        }
+        let v = list_videos(&d.to_string_lossy());
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(v, [d.join("a.mp4")]);
+    }
 }
