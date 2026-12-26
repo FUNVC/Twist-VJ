@@ -54,7 +54,7 @@ impl Sim {
             focused: Some(false),
             minimized: Some(false),
         };
-        st.matcher = Matcher { alive: true, line_age: Some(0.2), level_db: Some(-18.0) };
+        st.matcher = Matcher { alive: true, ended: false, line_age: Some(0.2), level_db: Some(-18.0) };
         st.mat = Match {
             state: "listening".into(),
             nudge_ms: Some(0.0),

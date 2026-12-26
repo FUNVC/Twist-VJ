@@ -29,6 +29,8 @@ pub fn data_dir() -> PathBuf {
 #[serde(default)]
 pub struct Config {
     pub mv_dir: String,
+    /// あれば mv_dir の代わりに、Eagle のこのフォルダの動画を使う
+    pub eagle: Option<crate::eagle::Source>,
     pub generic_dir: String,
     /// 音声入力の機器の名前(番号は保存しない。空 = 既定の入力)
     pub device: String,
@@ -53,6 +55,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             mv_dir: String::new(),
+            eagle: None,
             generic_dir: String::new(),
             device: String::new(),
             display: 0,
@@ -75,6 +78,17 @@ fn ui_config_path() -> PathBuf {
 }
 
 impl Config {
+    pub fn has_mv(&self) -> bool {
+        self.eagle.is_some() || !self.mv_dir.is_empty()
+    }
+
+    pub fn mv_label(&self) -> String {
+        match &self.eagle {
+            Some(e) => format!("Eagle: {}{}", e.label, if e.subfolders { "(サブフォルダを含む)" } else { "" }),
+            None => self.mv_dir.clone(),
+        }
+    }
+
     pub fn load() -> Self {
         let mut c = Self::load_raw();
         // 古い設定(番号だけ)は既定の入力として読む。番号は機器の抜き差しで変わり、道具ごとにも違う
@@ -102,6 +116,13 @@ impl Config {
             }
         }
         c
+    }
+
+    pub fn mv_source(&self) -> Option<crate::watch::Source> {
+        match &self.eagle {
+            Some(e) => Some(crate::watch::Source::Eagle(e.clone())),
+            None => (!self.mv_dir.is_empty()).then(|| crate::watch::Source::Folder(self.mv_dir.clone())),
+        }
     }
 
     pub fn save(&self) {
@@ -257,6 +278,7 @@ pub fn is_image(p: impl AsRef<Path>) -> bool {
         .unwrap_or(false)
 }
 
+/// 改行を含むパスは、build_library に渡す一覧(1 行に 1 つ)を崩すので外す
 pub fn list_videos(dir: &str) -> Vec<PathBuf> {
     fn walk(d: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(d) else { return };
@@ -266,7 +288,7 @@ pub fn list_videos(dir: &str) -> Vec<PathBuf> {
                 if depth < 8 {
                     walk(&p, depth + 1, out);
                 }
-            } else if is_video(&p) {
+            } else if is_video(&p) && p.is_file() && !p.to_string_lossy().contains(['\n', '\r']) {
                 out.push(p);
             }
         }
@@ -277,4 +299,23 @@ pub fn list_videos(dir: &str) -> Vec<PathBuf> {
     }
     v.sort();
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Windows では、改行を含む名前のファイルを作れない
+    #[cfg(unix)]
+    #[test]
+    fn list_videos_skips_paths_with_line_breaks() {
+        let d = std::env::temp_dir().join(format!("list-videos-test-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("x\ny")).unwrap();
+        for n in ["a.mp4", "b\nc.mp4", "b\rc.mp4", "x\ny/d.mp4", "e.txt"] {
+            std::fs::write(d.join(n), "").unwrap();
+        }
+        let v = list_videos(&d.to_string_lossy());
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(v, [d.join("a.mp4")]);
+    }
 }

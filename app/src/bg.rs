@@ -24,7 +24,8 @@ pub enum Conn {
 pub enum LibEvent {
     Started { total: usize },
     Item { file: String, status: String, error: Option<String> },
-    Finished { ok: bool, message: String },
+    /// missing は、MV が見つからない(ドライブが外れたなど)ので作らなかった
+    Finished { ok: bool, missing: bool, message: String },
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +37,10 @@ pub enum Bg {
     Library(LibEvent),
     /// 音声入力の一覧(取れなかったときは理由)
     Devices(Result<Vec<crate::tools::Device>, String>),
+    /// Eagle のライブラリを読み終えた
+    Eagle(PathBuf, Result<std::sync::Arc<crate::eagle::Index>, String>),
+    /// 見張っている MV のフォルダの、いまの動画の一覧(watch)
+    Files(crate::watch::Source, Vec<PathBuf>),
     Picked { purpose: String, paths: Vec<PathBuf> },
     Thumb { file: String, w: u32, h: u32, rgba: Vec<u8> },
     Preview { w: u32, h: u32, rgba: Vec<u8> },

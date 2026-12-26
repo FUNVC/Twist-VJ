@@ -5,26 +5,32 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// 照合データを作る。出来たら tmp → 本番の場所に差し替える(差し替えはエンジンを止めてから UI が行う)
-pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, mv_dir: String, out_dir: PathBuf) {
+/// build_library の終了コード: MV が見つからないので照合データを書かなかった
+const EXIT_MISSING: i32 = 3;
+
+/// 照合データを out_dir に作り、できたら install に差し替える(None なら差し替えずに捨てる)。
+/// reuse があれば、変わっていない MV は前の照合データを使い回す。list は動画のパスを 1 行ずつ書いた .txt
+pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, list: PathBuf, total: usize, reuse: Option<PathBuf>, out_dir: PathBuf, install: Option<PathBuf>) {
     std::thread::spawn(move || {
-        let total = crate::config::list_videos(&mv_dir).len();
         bg::send(Bg::Library(LibEvent::Started { total }));
         if !builder.is_file() {
-            bg::send(Bg::Library(LibEvent::Finished { ok: false, message: format!("見つかりません: {}", builder.display()) }));
+            bg::send(Bg::Library(LibEvent::Finished { ok: false, missing: false, message: format!("見つかりません: {}", builder.display()) }));
             return;
         }
         let _ = std::fs::remove_dir_all(&out_dir);
-        let run = |json: bool| -> (bool, usize, String) {
+        let run = |json: bool| -> (Option<i32>, usize, String) {
             let mut c = Command::new(&builder);
-            c.arg(&mv_dir).arg(&out_dir);
+            c.arg(&list).arg(&out_dir);
+            if let Some(d) = &reuse {
+                c.arg("--reuse").arg(d);
+            }
             if json {
                 c.arg("--json");
             }
             c.env("FFMPEG", &ffmpeg).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut child = match hidden(&mut c).spawn() {
                 Ok(ch) => ch,
-                Err(e) => return (false, 0, e.to_string()),
+                Err(e) => return (None, 0, e.to_string()),
             };
             let mut err = child.stderr.take().unwrap();
             let et = std::thread::spawn(move || {
@@ -45,20 +51,110 @@ pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, mv_dir: String, out_dir:
                     }
                 }
             }
-            let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+            let code = child.wait().ok().and_then(|s| s.code());
             let e = et.join().unwrap_or_default();
             let last = e.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").to_string();
-            (ok, n, last)
+            (code, n, last)
         };
-        let (mut ok, n, mut msg) = run(true);
-        if !ok && n == 0 {
+        let (mut code, n, mut msg) = run(true);
+        if code != Some(0) && n == 0 {
             // --json を知らない古い版
             let r = run(false);
-            ok = r.0;
+            code = r.0;
             msg = r.2;
         }
-        bg::send(Bg::Library(LibEvent::Finished { ok, message: msg }));
+        let mut ok = code == Some(0);
+        if ok {
+            match &install {
+                Some(dst) => {
+                    if let Err(e) = swap_dir(&out_dir, dst) {
+                        ok = false;
+                        msg = format!("照合データを差し替えられません: {e}");
+                    }
+                }
+                None => {
+                    let _ = std::fs::remove_dir_all(&out_dir);
+                }
+            }
+        }
+        bg::send(Bg::Library(LibEvent::Finished { ok, missing: code == Some(EXIT_MISSING), message: msg }));
     });
+}
+
+/// 照合データを new のものに差し替える。失敗したら、前の照合データに戻して Err を返す。
+///
+/// Windows では、照合の側が pairs.bin を開いている間、それが入ったフォルダの名前を変えられない。
+/// 開いているファイルそのものの名前は変えられるので、フォルダは残してファイルを 1 つずつ移す。
+/// ウイルス対策ソフトなどが一時的に開いていて失敗することもあるので、少し待ってやり直す
+fn swap_dir(new: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut old = dst.as_os_str().to_owned();
+    old.push(".old");
+    let old = PathBuf::from(old);
+    let mut last = Ok(());
+    for _ in 0..40 {
+        last = try_swap(new, dst, &old);
+        if last.is_ok() {
+            // 照合の側が前の pairs.bin をまだ開いていて消せないときは、次の差し替えで消す
+            let _ = std::fs::remove_dir_all(&old);
+            let _ = std::fs::remove_dir_all(new);
+            break;
+        }
+        // 前のファイルを戻し切れなかった。やり直すと new と混ざるので、old に残したまま終わる(次の差し替えで戻す)
+        if stranded(dst, &old) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    last
+}
+
+/// 前の照合データが old にしかない(songs.json は最初に外して最後に戻すので、これだけ見ればよい)
+fn stranded(dst: &Path, old: &Path) -> bool {
+    !dst.join("songs.json").exists() && old.join("songs.json").exists()
+}
+
+fn try_swap(new: &Path, dst: &Path, old: &Path) -> std::io::Result<()> {
+    if stranded(dst, old) {
+        let mut back = names(old)?;
+        back.sort_by_key(|n| n == "songs.json");
+        for n in back {
+            std::fs::rename(old.join(&n), dst.join(&n))?;
+        }
+    }
+    if old.exists() {
+        std::fs::remove_dir_all(old)?;
+    }
+    std::fs::create_dir_all(old)?;
+    std::fs::create_dir_all(dst)?;
+    // 照合の側は songs.json で差し替えに気づくので、最初に外して最後に置く
+    let is_list = |n: &std::ffi::OsString| n == "songs.json";
+    let mut out = names(dst)?;
+    out.sort_by_key(|n| !is_list(n));
+    let mut put = names(new)?;
+    put.sort_by_key(is_list);
+    let moves = out.iter().map(|n| (dst.join(n), old.join(n))).chain(put.iter().map(|n| (new.join(n), dst.join(n))));
+    let mut done = Vec::new();
+    for (from, to) in moves {
+        if let Err(e) = std::fs::rename(&from, &to) {
+            for (from, to) in done.iter().rev() {
+                let mut n = 0;
+                while let Err(e) = std::fs::rename(to, from) {
+                    n += 1;
+                    if n == 20 {
+                        return Err(e);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            return Err(e);
+        }
+        done.push((from, to));
+    }
+    Ok(())
+}
+
+fn names(dir: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
+    std::fs::read_dir(dir)?.map(|e| e.map(|e| e.file_name())).collect()
 }
 
 /// 照合データに入っている MV の一覧(songs.json の path)
@@ -342,4 +438,61 @@ pub fn preview() {
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &Path, files: &[(&str, &str)]) {
+        std::fs::create_dir_all(dir).unwrap();
+        for (n, s) in files {
+            std::fs::write(dir.join(n), s).unwrap();
+        }
+    }
+
+    fn read(dir: &Path) -> Vec<(String, String)> {
+        let mut v: Vec<_> = names(dir).unwrap().into_iter().map(|n| (n.to_string_lossy().into_owned(), std::fs::read_to_string(dir.join(&n)).unwrap())).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn swaps_while_pairs_is_open_and_restores_on_failure() {
+        let root = std::env::temp_dir().join(format!("swap-test-{}", std::process::id()));
+        let (dst, new) = (root.join("library"), root.join("library.new"));
+        write(&dst, &[("songs.json", "1"), ("fingerprints.bin", "1"), ("pairs.bin", "1")]);
+        let before = read(&dst);
+        write(&new, &[("songs.json", "2"), ("fingerprints.bin", "2")]);
+        // 前のファイルを外したあとで、新しいファイルを移せない
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |m| std::fs::set_permissions(&new, std::fs::Permissions::from_mode(m)).unwrap();
+            mode(0o555);
+            assert!(try_swap(&new, &dst, &root.join("library.old")).is_err());
+            mode(0o755);
+            assert_eq!(read(&dst), before);
+        }
+
+        // 前の差し替えで戻し切れなかった照合データは、消さずに戻してから始める
+        let old = root.join("library.old");
+        std::fs::create_dir_all(&old).unwrap();
+        for n in ["songs.json", "fingerprints.bin"] {
+            std::fs::rename(dst.join(n), old.join(n)).unwrap();
+        }
+        assert!(try_swap(&root.join("none"), &dst, &old).is_err());
+        assert_eq!(read(&dst), before);
+
+        // 照合の側と同じ開き方で、前の pairs.bin を開いたまま差し替える
+        let mut open = std::fs::File::open(dst.join("pairs.bin")).unwrap();
+        swap_dir(&new, &dst).unwrap();
+        assert_eq!(read(&dst), [("fingerprints.bin".into(), "2".into()), ("songs.json".into(), "2".into())]);
+        let mut s = String::new();
+        open.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "1", "開いていたファイルは前の中身のまま読める");
+        assert!(!new.exists());
+        drop(open);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
