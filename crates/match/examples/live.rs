@@ -191,7 +191,7 @@ impl Engine {
         };
         let follow_json = self.follower.as_mut().map(|f| {
             let m = &self.matcher;
-            let (fl, err) = f.update(&est, |h| m.hyps[h].alpha, m.recent_peaks(), m.now_frame());
+            let (fl, err) = f.update(&est, &m.hyps, m.recent_peaks(), m.now_frame());
             if let Some(e) = err {
                 log(&format!("pairs.bin を読めない: {e}"));
             }
