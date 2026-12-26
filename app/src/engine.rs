@@ -29,14 +29,14 @@ pub struct Opts {
     pub port: u16,
     /// 起動しない(照合データがないなど)
     pub hold: bool,
-    /// 起動し直す前に、この照合データを本番の場所に差し替える
-    pub swap_library: Option<PathBuf>,
 }
 
 pub enum Ctl {
     Send(Value),
     /// 設定を変えて起動し直す(動いているエンジンは止める)
     Restart(Opts),
+    /// 照合データができた。hold で待っているときだけ起動する(動いている照合の側は、差し替えを自分で見つけて読み直す)
+    LibraryReady(Opts),
     /// エンジンを止め、勝手に起動し直さない
     Stop,
     /// 止めて、終わったら知らせる(確かめる用)
@@ -165,11 +165,13 @@ impl Supervisor {
                     self.drop_stream();
                 }
             }
-            Ctl::Restart(mut opts) => {
-                self.shutdown_engine();
-                if let Some(new) = opts.swap_library.take() {
-                    swap_dir(&new, &opts.library);
+            Ctl::LibraryReady(opts) => {
+                if self.opts.hold {
+                    self.handle(Ctl::Restart(opts));
                 }
+            }
+            Ctl::Restart(opts) => {
+                self.shutdown_engine();
                 let keep_port = self.opts.port;
                 self.opts = opts;
                 if self.opts.port == 0 {
@@ -484,18 +486,6 @@ impl StateGate {
         }
         ok
     }
-}
-
-/// 照合データを差し替える(照合の側がファイルを離すまで少し待つ)
-fn swap_dir(new: &PathBuf, dst: &PathBuf) {
-    for _ in 0..20 {
-        let _ = std::fs::remove_dir_all(dst);
-        if !dst.exists() && std::fs::rename(new, dst).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    bg::send(Bg::Conn(Conn::Failed("照合データを差し替えられません(使用中)。前のデータで起動します".into())));
 }
 
 /// UI が落ちても道連れにならないように起動する(Windows:別のコンソール・ジョブから離す。それ以外:別のプロセスグループにする)

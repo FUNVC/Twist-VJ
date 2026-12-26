@@ -118,6 +118,13 @@ impl Config {
         c
     }
 
+    pub fn mv_source(&self) -> Option<crate::watch::Source> {
+        match &self.eagle {
+            Some(e) => Some(crate::watch::Source::Eagle(e.clone())),
+            None => (!self.mv_dir.is_empty()).then(|| crate::watch::Source::Folder(self.mv_dir.clone())),
+        }
+    }
+
     pub fn save(&self) {
         if NO_SAVE.load(std::sync::atomic::Ordering::Relaxed) {
             return;

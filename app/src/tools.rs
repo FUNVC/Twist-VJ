@@ -5,9 +5,9 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// reuse があれば、変わっていない MV は前の照合データを使い回す。input は MV のフォルダか、動画のパスを 1 行ずつ書いた .txt。
-/// 照合データを作る。出来たら tmp → 本番の場所に差し替える(差し替えはエンジンを止めてから UI が行う)
-pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, input: PathBuf, total: usize, reuse: Option<PathBuf>, out_dir: PathBuf) {
+/// 照合データを out_dir に作り、できたら install に差し替える(None なら差し替えずに捨てる)。
+/// reuse があれば、変わっていない MV は前の照合データを使い回す。list は動画のパスを 1 行ずつ書いた .txt
+pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, list: PathBuf, total: usize, reuse: Option<PathBuf>, out_dir: PathBuf, install: Option<PathBuf>) {
     std::thread::spawn(move || {
         bg::send(Bg::Library(LibEvent::Started { total }));
         if !builder.is_file() {
@@ -17,7 +17,7 @@ pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, input: PathBuf, total: u
         let _ = std::fs::remove_dir_all(&out_dir);
         let run = |json: bool| -> (bool, usize, String) {
             let mut c = Command::new(&builder);
-            c.arg(&input).arg(&out_dir);
+            c.arg(&list).arg(&out_dir);
             if let Some(d) = &reuse {
                 c.arg("--reuse").arg(d);
             }
@@ -60,8 +60,35 @@ pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, input: PathBuf, total: u
             ok = r.0;
             msg = r.2;
         }
+        if ok {
+            match &install {
+                Some(dst) => {
+                    if let Err(e) = swap_dir(&out_dir, dst) {
+                        ok = false;
+                        msg = format!("照合データを差し替えられません: {e}");
+                    }
+                }
+                None => {
+                    let _ = std::fs::remove_dir_all(&out_dir);
+                }
+            }
+        }
         bg::send(Bg::Library(LibEvent::Finished { ok, message: msg }));
     });
+}
+
+/// 照合の側が読んでいる途中だと、Windows では消せないことがあるので、少し待ってやり直す
+fn swap_dir(new: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last = Ok(());
+    for _ in 0..40 {
+        let _ = std::fs::remove_dir_all(dst);
+        last = std::fs::rename(new, dst);
+        if last.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    last
 }
 
 /// 照合データに入っている MV の一覧(songs.json の path)

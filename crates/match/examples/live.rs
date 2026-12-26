@@ -5,6 +5,7 @@
 //!   live <照合データ> --simulate <テスト音声.wav> [--limit 秒]   # マイクの代わりに wav を実時間で流す(音は出さない)
 //!
 //! <照合データ> は build_library の出力フォルダ(songs.json と fingerprints.bin がある)。
+//! 動いている間にこのフォルダが差し替えられたら、照合を止めずに新しい照合データへ移る(matcher::Session)。
 //!
 //! 出力(標準出力。docs/tasks/005-live-quick-build.md の「プロセス間の約束」):
 //!   {"t": 入力開始からの秒, "epoch": その最後のサンプルがマイクに入った UNIX 秒,
@@ -34,12 +35,11 @@ use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use matcher::dsp::Resampler;
-use matcher::{Follower, HashKind, Library, Method, PairSource, PairsFile, StreamingMatcher, TempoTracker, SR};
+use matcher::{HashKind, Method, Reload, Session, Step, TempoTracker, SR};
 
 fn log(msg: &str) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -114,16 +114,12 @@ impl ClockModel {
 // ---------------------------------------------------------------- 照合と出力
 
 struct Engine {
-    lib: Arc<Library>,
-    method: Method,
+    session: Session,
     n_chunk: usize,
-    matcher: StreamingMatcher,
     /// テンポの解析(照合と同じ音を同じ順に入れる。照合器と一緒に作り直す)
     tempo: TempoTracker,
-    /// 曲の直線を追う(照合器と一緒に作り直す)。None なら follow を書かない
-    follower: Option<Follower>,
-    /// matcher を作り直したときの時刻のずれ
-    t_base: f64,
+    /// tempo を作り直したときの時刻のずれ
+    tempo_base: f64,
     pending: Vec<f32>,
     proc_sec: VecDeque<f64>,
     n_lines: u64,
@@ -133,15 +129,12 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(lib: Arc<Library>, method: Method, chunk: f64, follower: Option<Follower>) -> Self {
+    fn new(session: Session, chunk: f64) -> Self {
         Self {
-            matcher: StreamingMatcher::new(lib.clone(), method),
+            session,
             tempo: TempoTracker::new(),
-            follower,
-            lib,
-            method,
             n_chunk: (chunk * SR as f64).round() as usize,
-            t_base: 0.0,
+            tempo_base: 0.0,
             pending: Vec::new(),
             proc_sec: VecDeque::new(),
             n_lines: 0,
@@ -151,7 +144,7 @@ impl Engine {
     }
 
     fn t_pushed(&self) -> f64 {
-        self.t_base + self.matcher.samples_in() as f64 / SR as f64
+        self.session.t()
     }
 
     fn t_buffered(&self) -> f64 {
@@ -169,15 +162,20 @@ impl Engine {
 
     fn step(&mut self, c: &[f32], epoch_of_t: &dyn Fn(f64) -> Option<f64>) {
         let t0 = Instant::now();
-        let m = &mut self.matcher;
-        let est = match catch_unwind(AssertUnwindSafe(|| m.push(c))) {
+        match self.session.poll() {
+            Some(Reload::Swapped(n)) => log(&format!("照合データを差し替えた: {n} 曲")),
+            Some(Reload::Failed(e)) => log(&format!("差し替えられた照合データを読めない(前の照合データで続ける): {e}")),
+            None => {}
+        }
+        let m = &mut self.session;
+        let Step { est, follow } = match catch_unwind(AssertUnwindSafe(|| m.push(c))) {
             Ok(e) => e,
             Err(_) => {
                 self.n_errors += 1;
                 log("照合で例外(照合器を作り直す)");
                 let t = self.t_pushed() + c.len() as f64 / SR as f64;
                 self.reset_matcher(t);
-                Vec::new()
+                Step { est: Vec::new(), follow: None }
             }
         };
         let tr = &mut self.tempo;
@@ -186,12 +184,13 @@ impl Engine {
             Err(_) => {
                 log("テンポの解析で例外(作り直す)");
                 self.tempo = TempoTracker::new();
+                self.tempo_base = self.t_pushed();
                 None
             }
         };
-        let follow_json = self.follower.as_mut().map(|f| {
-            let m = &self.matcher;
-            let fl = f.update(&est, |h| m.hyps[h].alpha, m.recent_peaks(), m.now_frame()).unwrap_or_else(|e| {
+        let lib = self.session.library();
+        let follow_json = follow.map(|r| {
+            let fl = r.unwrap_or_else(|e| {
                 log(&format!("pairs.bin を読めない: {e}"));
                 Vec::new()
             });
@@ -200,7 +199,7 @@ impl Engine {
                 .map(|x| {
                     format!(
                         "{{\"song\": {}, \"pos\": {}, \"speed\": {}, \"hits\": {}}}",
-                        common::json_str(self.lib.songs.get(x.song).map(|s| s.name.as_str()).unwrap_or("")),
+                        common::json_str(lib.songs.get(x.song).map(|s| s.name.as_str()).unwrap_or("")),
                         common::num(x.pos, 4),
                         common::num(x.speed, 6),
                         x.hits
@@ -214,7 +213,7 @@ impl Engine {
         // 拍の頭の時刻は、照合と同じ時計(epoch)に、音の位置から直す(処理にかかった時間は入らない)
         let tempo_json = match tempo {
             Some(e) => {
-                let tb = self.t_base + e.beat_sample / SR as f64;
+                let tb = self.tempo_base + e.beat_sample / SR as f64;
                 match epoch_of_t(tb) {
                     Some(be) => format!(
                         "{{\"bpm\": {}, \"beat_epoch\": {be:.6}, \"conf\": {}}}",
@@ -227,12 +226,12 @@ impl Engine {
             None => "null".into(),
         };
         // 32 ビットの確信度は、20 ビットの半分のしきい値で同じ働きになる(指示書 004)。読む側のしきい値を 1 つで済ませるため、20 ビットの尺度にそろえる
-        let scale = if self.lib.kind == HashKind::Triplet32 { 2.0 } else { 1.0 };
+        let scale = if lib.kind == HashKind::Triplet32 { 2.0 } else { 1.0 };
         let cands: Vec<String> = est
             .iter()
             .take(3)
             .map(|e| {
-                let s = self.lib.songs.get(e.song);
+                let s = lib.songs.get(e.song);
                 format!(
                     "{{\"song\": {}, \"file\": {}, \"pos\": {}, \"speed\": {}, \"conf\": {}}}",
                     common::json_str(s.map(|s| s.name.as_str()).unwrap_or("")),
@@ -274,12 +273,9 @@ impl Engine {
     }
 
     fn reset_matcher(&mut self, t_now: f64) {
-        self.matcher = StreamingMatcher::new(self.lib.clone(), self.method);
+        self.session.reset(t_now);
         self.tempo = TempoTracker::new();
-        if let Some(f) = self.follower.as_mut() {
-            f.reset();
-        }
-        self.t_base = t_now;
+        self.tempo_base = t_now;
         self.pending.clear();
     }
 
@@ -299,7 +295,7 @@ impl Engine {
         let n = ((t_now - self.t_pushed()) * SR as f64).round() as i64;
         if n > 0 {
             let z = vec![0.0f32; n as usize];
-            let m = &mut self.matcher;
+            let m = &mut self.session;
             let tr = &mut self.tempo;
             if catch_unwind(AssertUnwindSafe(|| {
                 m.push(&z);
@@ -805,8 +801,8 @@ fn main() {
     });
     let chunk = args.f64_or("chunk", 0.5);
     let libdir = find_library(Path::new(&args.pos[0]));
-    let mut lib = match Library::load(&libdir) {
-        Ok(l) => l,
+    let mut session = match Session::open(&libdir, method) {
+        Ok(s) => s,
         Err(e) => {
             log(&format!("照合データを読めない: {}: {e}", libdir.display()));
             std::process::exit(1);
@@ -814,8 +810,9 @@ fn main() {
     };
     if let Some(n) = args.get("augment").and_then(|v| v.parse::<usize>().ok()) {
         log(&format!("測定用: 照合データを複製して {n} 曲相当にする"));
-        lib = lib.augmented(n);
+        session.augment(n);
     }
+    let lib = session.library();
     log(&format!(
         "照合データ: {} 曲、ハッシュ({} ビット){} 件、方式 {:?}、塊 {} 秒",
         lib.n_songs(),
@@ -843,22 +840,10 @@ fn main() {
         stat_every: args.f64_or("stat-every", 10.0),
         duration: args.get("duration").and_then(|v| v.parse().ok()),
     };
-    let lib = Arc::new(lib);
-    let follower = match lib.kind {
-        HashKind::Pair20 => Some(Follower::new(PairSource::Library(lib.clone()))),
-        HashKind::Triplet32 => match PairsFile::open(&libdir, lib.n_songs()) {
-            Ok(Some(f)) => Some(Follower::new(PairSource::File(f))),
-            Ok(None) => {
-                log("照合データに pairs.bin がないので、曲の直線を追わない(follow を書かない)");
-                None
-            }
-            Err(e) => {
-                log(&format!("pairs.bin を読めないので、曲の直線を追わない(follow を書かない): {e}"));
-                None
-            }
-        },
-    };
-    let mut eng = Engine::new(lib, method, chunk, follower);
+    if let Some(why) = session.no_follow() {
+        log(&format!("曲の直線を追わない(follow を書かない): {why}"));
+    }
+    let mut eng = Engine::new(session, chunk);
     if let Some(sim) = args.get("simulate") {
         run_simulate(Path::new(sim), args.get("limit").and_then(|v| v.parse().ok()), &o, &mut eng);
     } else {

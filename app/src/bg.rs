@@ -38,6 +38,8 @@ pub enum Bg {
     Devices(Result<Vec<crate::tools::Device>, String>),
     /// Eagle のライブラリを読み終えた
     Eagle(PathBuf, Result<std::sync::Arc<crate::eagle::Index>, String>),
+    /// 見張っている MV のフォルダの、いまの動画の一覧(watch)
+    Files(crate::watch::Source, Vec<PathBuf>),
     Picked { purpose: String, paths: Vec<PathBuf> },
     Thumb { file: String, w: u32, h: u32, rgba: Vec<u8> },
     Preview { w: u32, h: u32, rgba: Vec<u8> },

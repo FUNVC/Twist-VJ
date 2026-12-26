@@ -14,6 +14,7 @@ mod protocol;
 mod tokens;
 mod tools;
 mod view;
+mod watch;
 
 use bg::{Bg, Conn, LibEvent};
 use config::{Clip, Config, SetFile, SetLayer};
@@ -289,8 +290,10 @@ pub struct Library {
     pub message: String,
     /// Eagle のライブラリを読んでいる(files はまだ空)
     pub loading: bool,
-    /// 作っている照合データの元(作っている間に選び直されたかを見分ける)
+    /// 作っている照合データの元(作っている間に動画が増減したか、選び直されたかを見分ける)
     pub building_sig: String,
+    /// 作り始める前に照合できた曲
+    pub before: HashSet<String>,
 }
 
 impl Library {
@@ -436,7 +439,6 @@ pub struct App {
     pub eagle_libraries: Vec<PathBuf>,
     pub eagle_picker: Option<EaglePicker>,
     pub eagle_then: Option<EagleThen>,
-    pub swap_pending: bool,
     pub hover_layer: Option<String>,
     /// 並べ替えのためにドラッグしているレイヤー
     pub dragging: Option<String>,
@@ -535,7 +537,6 @@ impl App {
             eagle_libraries: eagle::libraries(),
             eagle_picker: None,
             eagle_then: None,
-            swap_pending: false,
             dragging: None,
             hover_clip: args_hover.clone(),
             hover_layer: args_hover.map(|(l, _)| l),
@@ -579,7 +580,9 @@ impl App {
         if !app.args.fake {
             engine::PREVIEW_PORT.store(app.cfg.preview_port, std::sync::atomic::Ordering::Relaxed);
             tools::preview();
-            app.check_library_on_start();
+            app.check_library();
+            watch::set(app.cfg.mv_source());
+            watch::start();
         }
         if app.args.eagle_open {
             let _ = app.handle(Msg::OpenEagle);
@@ -736,22 +739,16 @@ impl App {
             latency_ms: self.cfg.latency_ms,
             reanalysis_sec: self.cfg.reanalysis_sec,
             port: self.cfg.engine_port,
-            hold: !lib_ok || self.lib.building,
-            swap_library: None,
+            hold: !lib_ok,
         }
     }
 
-    fn restart_engine(&mut self, swap: Option<PathBuf>) {
+    fn restart_engine(&mut self) {
         if self.args.fake {
             self.notice("偽のエンジンでは起動し直しません");
             return;
         }
-        let mut o = self.engine_opts();
-        if swap.is_some() {
-            o.hold = false;
-        }
-        o.swap_library = swap;
-        engine::control(engine::Ctl::Restart(o));
+        engine::control(engine::Ctl::Restart(self.engine_opts()));
     }
 
     fn refresh_counts(&mut self) {
@@ -890,7 +887,7 @@ impl App {
                 self.lib.files = files;
                 self.refresh_library_items();
                 match then {
-                    EagleThen::CheckChanged => self.check_library_on_start(),
+                    EagleThen::CheckChanged => self.check_library(),
                     EagleThen::Rebuild => self.rebuild_library(true),
                 }
             }
@@ -917,6 +914,7 @@ impl App {
         }
         self.cfg.eagle = Some(src);
         self.cfg.save();
+        watch::set(self.cfg.mv_source());
         self.eagle_then = None;
         self.lib.loading = false;
         self.lib.files = files;
@@ -930,8 +928,8 @@ impl App {
         config::data_dir().join("ui-library.sig")
     }
 
-    /// 起動時:MV のフォルダが変わっていたら照合データを作り直す
-    fn check_library_on_start(&mut self) {
+    /// 前に作ったときから動画が変わっていたら、照合データを作り直す
+    fn check_library(&mut self) {
         if !self.cfg.has_mv() || self.lib.loading {
             return;
         }
@@ -958,24 +956,57 @@ impl App {
             self.error = Some((self.lib.message.clone(), Instant::now()));
             return;
         }
-        let input = if self.cfg.eagle.is_some() {
-            let list = config::data_dir().join("library-files.txt");
-            let body: String = self.lib.files.iter().map(|f| format!("{}\n", f.display())).collect();
-            if let Err(e) = std::fs::write(&list, body) {
-                self.error = Some((format!("照合データを作れませんでした: {e}"), Instant::now()));
-                return;
-            }
-            list
-        } else {
-            PathBuf::from(&self.cfg.mv_dir)
-        };
+        let list = config::data_dir().join("library-files.txt");
+        let body: String = self.lib.files.iter().map(|f| format!("{}\n", f.display())).collect();
+        if let Err(e) = std::fs::write(&list, body) {
+            self.error = Some((format!("照合データを作れませんでした: {e}"), Instant::now()));
+            return;
+        }
         let reuse = (!full && self.paths.library.join("songs.json").is_file()).then(|| self.paths.library.clone());
         self.lib.building = true;
         self.lib.building_sig = self.library_sig();
-        self.lib.items.clear();
+        self.lib.before = self.lib.items.drain().filter(|(_, i)| i.status == "done").map(|(f, _)| f).collect();
         self.lib.message = "照合データを作っています".into();
         let tmp = config::data_dir().join("library.new");
-        tools::build_library(self.paths.builder.clone(), self.paths.ffmpeg.clone(), input, self.lib.files.len(), reuse, tmp);
+        // 偽のエンジンのときは本物の照合データを書き換えない
+        let install = (!self.args.fake).then(|| self.paths.library.clone());
+        tools::build_library(self.paths.builder.clone(), self.paths.ffmpeg.clone(), list, self.lib.files.len(), reuse, tmp, install);
+    }
+
+    fn on_library_built(&mut self) {
+        self.lib.items.retain(|_, v| v.status != "analyzing");
+        if self.args.fake {
+            self.lib.message = "照合データを作りました(偽のエンジンでは使いません)".into();
+            return;
+        }
+        let _ = std::fs::write(Self::sig_path(), &self.lib.building_sig);
+        if self.lib.items.is_empty() {
+            // --json を知らない版:作り終えたら songs.json から読む
+            self.refresh_library_items();
+        }
+        let added: Vec<String> = self
+            .lib
+            .files
+            .iter()
+            .map(|f| f.to_string_lossy())
+            .filter(|f| {
+                let k = norm(f);
+                !self.lib.before.contains(&k) && self.lib.items.get(&k).is_some_and(|i| i.status == "done")
+            })
+            .map(|f| file_stem(&f))
+            .collect();
+        self.lib.message = if self.lib.before.is_empty() {
+            "照合データを作りました".into()
+        } else if added.is_empty() {
+            "照合データを更新しました".into()
+        } else {
+            let rest = if added.len() > 3 { " ほか" } else { "" };
+            let m = format!("MV を {} 曲追加しました: {}{rest}", added.len(), added[..added.len().min(3)].join("、"));
+            self.notice(m.clone());
+            m
+        };
+        self.refresh_counts();
+        engine::control(engine::Ctl::LibraryReady(self.engine_opts()));
     }
 
     pub fn layer_state(&self, id: &str) -> Option<&protocol::Layer> {
@@ -1411,7 +1442,7 @@ impl App {
             }
             Msg::ApplyRestart => {
                 self.cfg.save();
-                self.restart_engine(None);
+                self.restart_engine();
             }
             Msg::RebuildLibrary => {
                 self.refresh_library_list(EagleThen::Rebuild);
@@ -1724,29 +1755,15 @@ impl App {
                 }
                 LibEvent::Finished { ok, message } => {
                     self.lib.building = false;
-                    if !self.lib.loading && self.lib.building_sig != self.library_sig() {
-                        // 作っている間に選び直された。古い方は使わずに作り直す
-                        self.rebuild_library(false);
-                        return Task::none();
-                    }
                     if ok {
-                        let _ = std::fs::write(Self::sig_path(), &self.lib.building_sig);
-                        self.lib.message = "照合データを作りました。エンジンを起動し直します".into();
-                        if self.args.fake {
-                            let _ = std::fs::remove_dir_all(config::data_dir().join("library.new"));
-                        } else {
-                            self.restart_engine(Some(config::data_dir().join("library.new")));
-                        }
-                        self.lib.items.retain(|_, v| v.status != "analyzing");
-                        if self.lib.items.is_empty() {
-                            // --json を知らない版:作り終えたら songs.json から読む
-                            for f in tools::library_files(&config::data_dir().join("library.new")) {
-                                self.lib.items.insert(norm(&f), LibItem { status: "done".into(), error: None });
-                            }
-                        }
+                        self.on_library_built();
                     } else {
                         self.lib.message = format!("照合データを作れませんでした: {message}");
                         self.error = Some((self.lib.message.clone(), Instant::now()));
+                    }
+                    // 作っている間に動画が増減したか、選び直された。いまできた分は使い回せる
+                    if !self.lib.loading && self.lib.building_sig != self.library_sig() {
+                        self.rebuild_library(false);
                     }
                 }
             },
@@ -1758,6 +1775,17 @@ impl App {
                 Err(e) => self.devices_state = Some(Err(e)),
             },
             Bg::Eagle(library, r) => self.on_eagle(library, r),
+            Bg::Files(source, files) => {
+                // 選び直す前のフォルダの一覧が、遅れて届くことがある
+                if self.cfg.mv_source() == Some(source) && !self.lib.loading {
+                    self.lib.files = files;
+                    // 作っている間に届いた分は、作り終えたときに確かめる
+                    if !self.lib.building {
+                        self.lib.message.clear();
+                        self.check_library();
+                    }
+                }
+            }
             Bg::Picked { purpose, paths } => {
                 let first = paths.first().cloned();
                 match purpose.as_str() {
@@ -1771,6 +1799,7 @@ impl App {
                                     self.cfg.generic_dir = self.cfg.mv_dir.clone();
                                 }
                                 self.cfg.save();
+                                watch::set(self.cfg.mv_source());
                                 self.refresh_library_list(EagleThen::Rebuild);
                                 self.refresh_counts();
                                 if self.lib.files.is_empty() {

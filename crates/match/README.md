@@ -64,6 +64,8 @@ cargo run --release -p matcher --example tempo_scan -- <テスト音声> [--out 
 照合データのフォルダにどちらの種類かが入っているので、`run_match` と `live` は自動で合わせる。
 `live` は 32 ビットの確信度を 2 倍して書くので、読む側のしきい値は 20 ビットと同じでよい(`run_match` は元の値のまま書く)。
 
+`live` の動作中に照合データのフォルダが差し替えられると、照合を続けたまま新しい照合データに移る(`Session`、[ADR 0007](../../docs/architecture/adr/0007-watch-and-hot-swap-library.md))。
+
 ## 照合データの形式
 
 `<フォルダ>/songs.json`(曲の一覧。`path` は MV の絶対パス)と `<フォルダ>/fingerprints.bin`
