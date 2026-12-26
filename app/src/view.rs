@@ -2,7 +2,7 @@
 use crate::bg::Conn;
 use crate::tokens::{color as c, dim, text as ts};
 use crate::{file_stem, App, Msg};
-use iced::widget::{column, container, image, mouse_area, pick_list, row, scrollable, space, stack, text, text_input, tooltip};
+use iced::widget::{button, center, column, container, image, mouse_area, opaque, pick_list, row, scrollable, space, stack, text, text_input, tooltip};
 use ui_kit::widget::{self as w, BadgeState, BlendMode, Confidence, KeyState, LevelState, Orientation, Tone, Variant};
 use iced::{border, Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Theme, Vector};
 
@@ -166,7 +166,11 @@ pub fn view(app: &App) -> El<'_> {
     let root = view_main(app);
     crate::perf::VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::perf::VIEW_US.fetch_add(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-    stack![root, crate::perf::DrawCounter].into()
+    let mut layers = stack![root];
+    if let Some(p) = &app.eagle_picker {
+        layers = layers.push(eagle_picker(app, p));
+    }
+    layers.push(crate::perf::DrawCounter).into()
 }
 
 fn view_main(app: &App) -> El<'_> {
@@ -435,10 +439,10 @@ fn alert_strip(app: &App) -> Option<El<'_>> {
     if let Some(w) = input_warn {
         items.push((w, c::WARNING_DEFAULT, c::WARNING_MUTED));
     }
-    let lib_empty = !app.args.fake && !app.lib.building && app.lib_songs == 0 && !app.cfg.mv_dir.is_empty();
+    let lib_empty = !app.args.fake && !app.lib.building && !app.lib.loading && app.lib_songs == 0 && app.cfg.has_mv();
     if lib_empty {
         let why = if app.lib.files.is_empty() {
-            format!("MV のフォルダ「{}」に動画が見つかりません。F2 → MV のフォルダ で動画の入ったフォルダを選んでください", app.cfg.mv_dir)
+            format!("MV のフォルダ「{}」に動画が見つかりません。F2 → MV のフォルダ で動画の入ったフォルダを選んでください", app.cfg.mv_label())
         } else {
             format!("MV のフォルダに動画が {} 本あります。F2 → 「照合データを作り直す」を押してください", app.lib.files.len())
         };
@@ -732,8 +736,10 @@ fn library(app: &App) -> El<'_> {
     .interaction(iced::mouse::Interaction::Pointer);
     let mut col = column![header].spacing(6);
     if app.cfg.library_open {
-        col = col.push(t(if app.cfg.mv_dir.is_empty() { "MV のフォルダが未設定(F2 → MV のフォルダ)".to_string() } else { format!("📁 {}", app.cfg.mv_dir) }, ts::CAPTION, c::TEXT_TERTIARY));
-        if !app.cfg.mv_dir.is_empty() && total == 0 {
+        col = col.push(t(if app.cfg.has_mv() { format!("📁 {}", app.cfg.mv_label()) } else { "MV のフォルダが未設定(F2 → MV のフォルダ)".to_string() }, ts::CAPTION, c::TEXT_TERTIARY));
+        if lib.loading {
+            col = col.push(t(EAGLE_LOADING, ts::CAPTION, c::TEXT_TERTIARY));
+        } else if app.cfg.has_mv() && total == 0 {
             col = col.push(t("✕ このフォルダに動画が見つかりません", ts::CAPTION, c::DANGER_DEFAULT).font(BOLD));
         }
         if lib.building {
@@ -798,8 +804,10 @@ fn settings(app: &App) -> El<'_> {
     };
     let lib = &app.lib;
     let n_files = lib.files.len();
-    let mv_note: El = if app.cfg.mv_dir.is_empty() {
+    let mv_note: El = if !app.cfg.has_mv() {
         t("MV の入ったフォルダを選んでください(下の階層も探します)", ts::CAPTION, c::TEXT_TERTIARY).into()
+    } else if lib.loading {
+        t(EAGLE_LOADING, ts::CAPTION, c::TEXT_TERTIARY).into()
     } else if n_files == 0 {
         t("✕ このフォルダに動画が見つかりません", ts::CAPTION, c::DANGER_DEFAULT).font(BOLD).into()
     } else if lib.building {
@@ -828,7 +836,7 @@ fn settings(app: &App) -> El<'_> {
         field("出力先のディスプレイ", pick_list(displays, sel_disp, |s: String| Msg::SetDisplay(s.split(':').next().and_then(|x| x.trim().parse().ok()).unwrap_or(0))).text_size(ts::LABEL).width(Length::Fill).into()),
         segmented(&[("全画面", Msg::SetFullscreen(true), app.cfg.fullscreen), ("窓", Msg::SetFullscreen(false), !app.cfg.fullscreen)], true),
         field("音声入力", column![pick_list(devs, sel_dev, Msg::SetDevice).text_size(ts::LABEL).width(Length::Fill), dev_note, small_button("一覧を取り直す", Msg::RefreshDevices)].spacing(4).into()),
-        field("MV のフォルダ(照合する動画)", column![path_text(&app.cfg.mv_dir), mv_note, row![small_button("フォルダを選ぶ…", Msg::PickMvDir), small_button("照合データを作り直す", Msg::RebuildLibrary)].spacing(6)].spacing(4).into()),
+        field("MV のフォルダ(照合する動画)", column![path_text(&app.cfg.mv_label()), mv_note, mv_buttons(app).push(small_button("照合データを作り直す", Msg::RebuildLibrary))].spacing(4).into()),
         field("汎用素材のフォルダ(MV がないときに流す)", column![path_text(&app.cfg.generic_dir), gen_note, small_button("フォルダを選ぶ…", Msg::PickGenericDir)].spacing(4).into()),
         field("出力プレビュー(1 秒あたり)", column![
             segmented(&[("オフ", Msg::PreviewFps(0), app.cfg.preview_fps == 0), ("5", Msg::PreviewFps(5), app.cfg.preview_fps == 5), ("10", Msg::PreviewFps(10), app.cfg.preview_fps >= 10)], true),
@@ -851,6 +859,85 @@ fn settings(app: &App) -> El<'_> {
     container(col).padding(16).width(Length::Fill).style(boxed(c::BACKGROUND_OVERLAY, c::BORDER_EMPHASIZED, dim::RADIUS_PANEL)).into()
 }
 
+/// MV のフォルダの選び方。Eagle のライブラリが見つからなければ、Eagle のボタンは出さない
+fn mv_buttons(app: &App) -> iced::widget::Row<'static, Msg> {
+    let r = row![small_button("フォルダを選ぶ…", Msg::PickMvDir)].spacing(6);
+    if app.eagle_libraries.is_empty() {
+        r
+    } else {
+        r.push(small_button("Eagle から選ぶ…", Msg::OpenEagle))
+    }
+}
+
+// ───────── Eagle のフォルダを選ぶ ─────────
+
+const EAGLE_LOADING: &str = "Eagle のライブラリを読み込んでいます…";
+
+fn eagle_picker<'a>(app: &'a App, p: &'a crate::EaglePicker) -> El<'a> {
+    let mut selectable = false;
+    let body: El = match &p.index {
+        None => t(EAGLE_LOADING, ts::BODY, c::TEXT_SECONDARY).into(),
+        Some(Err(e)) => t(e.clone(), ts::BODY, c::DANGER_DEFAULT).into(),
+        Some(Ok(ix)) => {
+            let mut list = column![].spacing(2);
+            // 直接入っている動画がなくても、下の階層にあれば親として出す
+            for f in ix.folders.iter().filter(|f| f.count(true) > 0) {
+                let n = f.count(p.subfolders);
+                let on = p.folder.as_deref() == Some(f.id.as_str());
+                let ok = (1..=crate::eagle::MAX_VIDEOS).contains(&n);
+                selectable |= on && ok;
+                let fg = if ok { c::TEXT_PRIMARY } else { c::TEXT_TERTIARY };
+                let mut r = row![space().width(f.depth as f32 * 16.0), t(f.name.as_str(), ts::BODY, fg).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
+                if n > crate::eagle::MAX_VIDEOS {
+                    r = r.push(t(format!("上限 {} 本を超えています", crate::eagle::MAX_VIDEOS), ts::CAPTION, c::WARNING_DEFAULT));
+                }
+                r = r.push(mono(format!("{n} 本"), ts::CAPTION, c::TEXT_SECONDARY));
+                list = list.push(button(r).width(Length::Fill).padding([5, 8]).on_press_maybe(ok.then(|| Msg::EagleFolder(f.id.clone()))).style(move |_, st| button::Style {
+                    background: Some(Background::Color(match st {
+                        _ if on && ok => c::CUE_MUTED,
+                        button::Status::Hovered | button::Status::Pressed => c::BACKGROUND_PANEL,
+                        _ => Color::TRANSPARENT,
+                    })),
+                    border: Border { color: if on && ok { c::CUE_DEFAULT } else { Color::TRANSPARENT }, width: 1.0, radius: 4.0.into() },
+                    ..Default::default()
+                }));
+            }
+            scrollable(container(list).padding(Padding::ZERO.right(14))).height(Length::Fill).into()
+        }
+    };
+    // 開き直したとき、選んであるフォルダが一覧の見えている範囲にないことがある
+    let selected = match (&p.index, &p.folder) {
+        (Some(Ok(ix)), Some(id)) => ix.folder(id).map(|f| format!("選択中: {}", f.path)).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let name = |l: &std::path::Path| file_stem(&l.to_string_lossy());
+    let library: El = if app.eagle_libraries.len() > 1 {
+        let names: Vec<String> = app.eagle_libraries.iter().map(|l| name(l)).collect();
+        let libs = app.eagle_libraries.clone();
+        let all = names.clone();
+        pick_list(names, Some(name(&p.library)), move |s: String| Msg::EagleLibrary(libs[all.iter().position(|n| *n == s).unwrap_or(0)].clone())).text_size(ts::LABEL).into()
+    } else {
+        t(name(&p.library), ts::LABEL, c::TEXT_SECONDARY).into()
+    };
+    let content = column![
+        row![t("Eagle のフォルダを選ぶ", ts::HEADING, c::TEXT_PRIMARY).font(BOLD), space().width(Length::Fill), library].spacing(8).align_y(Alignment::Center),
+        container(body).height(Length::Fill),
+        t(selected, ts::CAPTION, c::TEXT_SECONDARY),
+        row![
+            w::toggle(p.subfolders, Some(Msg::EagleSubfolders(!p.subfolders))),
+            t("サブフォルダを含む", ts::LABEL, c::TEXT_PRIMARY),
+            space().width(Length::Fill),
+            small_button("キャンセル", Msg::CloseEagle),
+            small_button_maybe("このフォルダを使う", selectable.then_some(Msg::UseEagleFolder), Variant::Primary),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(12);
+    let dialog = container(opaque(container(content).padding(16).style(boxed(c::BACKGROUND_OVERLAY, c::BORDER_EMPHASIZED, dim::RADIUS_PANEL)))).max_width(640).max_height(720);
+    opaque(mouse_area(center(dialog).padding(24).style(boxed(Color::BLACK.scale_alpha(0.6), Color::TRANSPARENT, 0.0))).on_press(Msg::CloseEagle))
+}
+
 // ───────── はじめて ─────────
 
 fn onboarding(app: &App) -> El<'_> {
@@ -862,12 +949,11 @@ fn onboarding(app: &App) -> El<'_> {
         .spacing(12)
         .into()
     };
-    let _ = app;
     let col = column![
         t("はじめに", ts::TITLE, c::TEXT_PRIMARY).font(BOLD),
         t("MV のフォルダを選ぶと、照合データを作って自動で動き始めます。", ts::BODY, c::TEXT_SECONDARY),
-        step("1", "MV のフォルダを選ぶ", "ライブラリの曲の MV が入ったフォルダ。照合データを作ります(1 本あたり数秒)", small_button("フォルダを選ぶ…", Msg::PickMvDir)),
-        step("2", "汎用素材のフォルダを選ぶ(任意)", "MV がない曲の間に流す動画。選ばなければ MV のフォルダを使います", small_button("フォルダを選ぶ…", Msg::PickGenericDir)),
+        step("1", "MV のフォルダを選ぶ", "ライブラリの曲の MV が入ったフォルダ。照合データを作ります(1 本あたり数秒)", mv_buttons(app).into()),
+        step("2", "汎用素材のフォルダを選ぶ(任意)", "MV がない曲の間に流す動画。選ばなければ MV のフォルダを使います(Eagle から選んだときは黒)", small_button("フォルダを選ぶ…", Msg::PickGenericDir)),
         step("3", "出力先と音声入力を選ぶ", "F2 の設定パネルで。あとから変えられます", key_button("F2", "設定を開く", Some(Msg::ToggleSettings), false, false, dim::SIZE_CONTROL_MD)),
     ]
     .spacing(20)

@@ -29,6 +29,8 @@ pub fn data_dir() -> PathBuf {
 #[serde(default)]
 pub struct Config {
     pub mv_dir: String,
+    /// あれば mv_dir の代わりに、Eagle のこのフォルダの動画を使う
+    pub eagle: Option<crate::eagle::Source>,
     pub generic_dir: String,
     /// 音声入力の機器の名前(番号は保存しない。空 = 既定の入力)
     pub device: String,
@@ -53,6 +55,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             mv_dir: String::new(),
+            eagle: None,
             generic_dir: String::new(),
             device: String::new(),
             display: 0,
@@ -75,6 +78,17 @@ fn ui_config_path() -> PathBuf {
 }
 
 impl Config {
+    pub fn has_mv(&self) -> bool {
+        self.eagle.is_some() || !self.mv_dir.is_empty()
+    }
+
+    pub fn mv_label(&self) -> String {
+        match &self.eagle {
+            Some(e) => format!("Eagle: {}{}", e.label, if e.subfolders { "(サブフォルダを含む)" } else { "" }),
+            None => self.mv_dir.clone(),
+        }
+    }
+
     pub fn load() -> Self {
         let mut c = Self::load_raw();
         // 古い設定(番号だけ)は既定の入力として読む。番号は機器の抜き差しで変わり、道具ごとにも違う

@@ -1,6 +1,6 @@
 //! 照合データの作成。
 //!
-//!   cargo run --release -p matcher --example build_library -- <MVフォルダ> <出力フォルダ> [--exclude 文字列 ...] [--hash 20|32] [--reuse 前の出力フォルダ] [--jobs 数]
+//!   cargo run --release -p matcher --example build_library -- <MVフォルダ | 一覧.txt> <出力フォルダ> [--exclude 文字列 ...] [--hash 20|32] [--reuse 前の出力フォルダ] [--jobs 数]
 //!
 //! --reuse: パス・大きさ・更新時刻が同じ MV は、前の照合データをそのまま使う(32 ビットで前の照合データに pairs.bin がなければ解析し直す)。
 //! --jobs: 同時に解析する数(既定はコアの半分)
@@ -11,6 +11,7 @@
 //! songs.json の path は MV の絶対パス。--exclude に指定した文字列をファイル名に含む MV は入れない。
 //! 曲の順(= 曲番号)はパスの文字列の順(Python の build_library.py を WSL で走らせたときと同じ)。
 //! MV フォルダには書き込まない。
+//! <MVフォルダ> の代わりに、動画のパスを 1 行ずつ書いた UTF-8 の .txt を渡すと、その動画だけを使う。
 
 mod common;
 
@@ -113,7 +114,7 @@ fn main() {
     // ほかの表示は標準エラーに回す
     let json = args.flag("json");
     if args.pos.len() < 2 {
-        eprintln!("使い方: build_library <MVフォルダ> <出力フォルダ> [--exclude 文字列 ...]");
+        eprintln!("使い方: build_library <MVフォルダ | 一覧.txt> <出力フォルダ> [--exclude 文字列 ...]");
         std::process::exit(2);
     }
     // 演奏中に作り直すこともあるので、既定ではコアの半分を空けておく
@@ -125,7 +126,17 @@ fn main() {
     excl.extend(args.pos[2..].iter().cloned());
     let material = std::path::absolute(&material).unwrap_or(material);
     let mut videos = Vec::new();
-    walk(&material, &mut videos);
+    if material.extension().is_some_and(|e| e == "txt") && material.is_file() {
+        match std::fs::read_to_string(&material) {
+            Ok(s) => videos.extend(s.lines().filter(|l| !l.is_empty()).map(PathBuf::from)),
+            Err(e) => {
+                eprintln!("一覧を読めません: {}: {e}", material.display());
+                std::process::exit(1);
+            }
+        }
+    } else {
+        walk(&material, &mut videos);
+    }
     videos.sort_by(|a, b| a.to_string_lossy().as_bytes().cmp(b.to_string_lossy().as_bytes()));
     if videos.is_empty() {
         eprintln!("動画ファイルが見つかりません: {}", material.display());
