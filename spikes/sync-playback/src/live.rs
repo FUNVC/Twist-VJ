@@ -1626,6 +1626,7 @@ impl App {
             "match": mt,
             "matcher": {
                 "alive": !self.eof && self.last_line.is_some() && age <= self.cfg.stale_sec,
+                "ended": self.eof,
                 "line_age": if age.is_finite() { Some(age) } else { None },
                 "level_db": if age <= self.cfg.stale_sec { self.last_level } else { None },
             },

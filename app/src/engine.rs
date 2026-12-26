@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -35,7 +35,8 @@ pub enum Ctl {
     Send(Value),
     /// 設定を変えて起動し直す(動いているエンジンは止める)
     Restart(Opts),
-    /// 照合データができた。hold で待っているときだけ起動する(動いている照合の側は、差し替えを自分で見つけて読み直す)
+    /// 照合データができた。hold で待っているときと、照合の側が終了しているときだけ起動し直す
+    /// (動いている照合の側は、差し替えを自分で見つけて読み直す)
     LibraryReady(Opts),
     /// エンジンを止め、勝手に起動し直さない
     Stop,
@@ -85,6 +86,8 @@ struct Supervisor {
     stream: Option<TcpStream>,
     gen: u64,
     last_rx: Arc<AtomicU64>,
+    /// 照合の側が終了している(いまの接続の state の matcher.ended)
+    matcher_ended: Arc<AtomicBool>,
     epoch: Instant,
     rd_tx: Sender<u64>,
     rd_rx: Receiver<u64>,
@@ -108,6 +111,7 @@ impl Supervisor {
             stream: None,
             gen: 0,
             last_rx: Arc::new(AtomicU64::new(0)),
+            matcher_ended: Arc::default(),
             epoch: now,
             rd_tx,
             rd_rx,
@@ -166,7 +170,7 @@ impl Supervisor {
                 }
             }
             Ctl::LibraryReady(opts) => {
-                if self.opts.hold {
+                if self.opts.hold || self.matcher_ended.load(Ordering::Relaxed) {
                     self.handle(Ctl::Restart(opts));
                 }
             }
@@ -203,6 +207,8 @@ impl Supervisor {
         if let Some(s) = self.stream.take() {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
+        // 前の接続の読み取りが遅れて書いても、次のエンジンに影響しないように作り直す
+        self.matcher_ended = Arc::default();
         self.gen += 1;
     }
 
@@ -314,6 +320,7 @@ impl Supervisor {
         let gen = self.gen;
         let tx = self.rd_tx.clone();
         let last = self.last_rx.clone();
+        let ended = self.matcher_ended.clone();
         let epoch = self.epoch;
         last.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
         std::thread::spawn(move || {
@@ -331,6 +338,7 @@ impl Supervisor {
                             match &m {
                                 protocol::Incoming::Hello { .. } => gate = StateGate::default(),
                                 protocol::Incoming::State(s) => {
+                                    ended.store(s.matcher.ended, Ordering::Relaxed);
                                     // 012:拍の位置は、画面に渡さない state でも覚えておく(点滅は手元で進める)
                                     crate::beat::update(s.tempo.as_ref());
                                     if !gate.pass(s) {
@@ -524,4 +532,35 @@ pub fn hidden(cmd: &mut Command) -> &mut Command {
         cmd.creation_flags(0x0800_0000);
     }
     cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_ready_restarts_only_when_matcher_ended() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sup = Supervisor::new(Opts { latency_ms: 1, ..Opts::default() });
+        sup.attach(TcpStream::connect(l.local_addr().unwrap()).unwrap());
+        let mut engine = l.accept().unwrap().0;
+        let next = || Ctl::LibraryReady(Opts { latency_ms: 2, ..Opts::default() });
+
+        // 行が届いていないだけ(照合データを読んでいる間など)なら、起動し直さない
+        writeln!(engine, r#"{{"type":"state","matcher":{{"alive":false,"ended":false}}}}"#).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        sup.handle(next());
+        assert_eq!(sup.opts.latency_ms, 1);
+
+        writeln!(engine, r#"{{"type":"state","matcher":{{"alive":false,"ended":true}}}}"#).unwrap();
+        let t0 = Instant::now();
+        while !sup.matcher_ended.load(Ordering::Relaxed) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "ended が伝わらない");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        sup.handle(next());
+        assert_eq!(sup.opts.latency_ms, 2);
+        assert!(sup.stream.is_none());
+        assert!(!sup.matcher_ended.load(Ordering::Relaxed), "次のエンジンに持ち越さない");
+    }
 }

@@ -18,6 +18,8 @@ use crate::peaks::{HashKind, SR};
 
 /// 差し替えを確かめる間隔
 const CHECK_EVERY: Duration = Duration::from_secs(1);
+/// 起動時に照合データを読めないとき、差し替えの途中とみて読み直し続ける時間
+const OPEN_RETRY: Duration = Duration::from_secs(3);
 
 /// 1 つの照合データと、それを使う照合器
 struct Tracker {
@@ -64,6 +66,27 @@ fn stamp(dir: &Path) -> Option<Stamp> {
     Some((m.modified().ok()?, m.len()))
 }
 
+/// 読めるまで読み直す。フォルダの差し替えは、古いフォルダを消してから新しいものを置くので、
+/// 途中ではファイルが欠けていて、読んでいる間に中身が入れ替わることもある
+fn open_settled(dir: &Path, method: Method) -> io::Result<(Tracker, Option<Stamp>)> {
+    let mut seen = stamp(dir);
+    let mut failing: Option<Instant> = None;
+    loop {
+        let r = Tracker::open(dir, method);
+        let now = stamp(dir);
+        if now != seen {
+            seen = now;
+            failing = None;
+            continue;
+        }
+        match r {
+            Ok(t) => return Ok((t, seen)),
+            Err(e) if failing.get_or_insert_with(Instant::now).elapsed() >= OPEN_RETRY => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
 struct Loading {
     /// 読み始めたときに照合器が持っていた音と、そのあとに入った音を送る
     tx: Sender<Vec<f32>>,
@@ -96,11 +119,11 @@ pub struct Session {
 
 impl Session {
     pub fn open(dir: &Path, method: Method) -> io::Result<Self> {
-        let seen = stamp(dir);
+        let (cur, seen) = open_settled(dir, method)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             method,
-            cur: Tracker::open(dir, method)?,
+            cur,
             t_base: 0.0,
             recent: VecDeque::new(),
             n_recent: 0,
@@ -288,6 +311,36 @@ mod tests {
         let step = s.push(chunks.next().unwrap());
         assert_eq!(s.library().songs[step.est[0].song].name, "c");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn opens_library_replaced_while_starting() {
+        let root = std::env::temp_dir().join(format!("session-test-{}-open", std::process::id()));
+        let (dir, new) = (root.join("library"), root.join("library.new"));
+        write(&dir, &[("a", 1)], HashKind::Pair20);
+        write(&new, &[("a", 1), ("b", 2)], HashKind::Pair20);
+        // 古いフォルダを消している途中(songs.json だけ残っている)で起動する
+        std::fs::remove_file(dir.join("fingerprints.bin")).unwrap();
+        let swap = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::remove_dir_all(&dir).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::rename(&new, &dir).unwrap();
+            })
+        };
+        let s = Session::open(&dir, Method::A).unwrap();
+        swap.join().unwrap();
+        assert_eq!(s.library().n_songs(), 2);
+        assert_eq!(s.seen, stamp(&dir));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn open_fails_when_library_stays_missing() {
+        let dir = std::env::temp_dir().join(format!("session-test-{}-missing", std::process::id()));
+        assert!(Session::open(&dir, Method::A).is_err());
     }
 
     #[test]
