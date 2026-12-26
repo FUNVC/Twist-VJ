@@ -66,7 +66,7 @@ fn stamp(dir: &Path) -> Option<Stamp> {
     Some((m.modified().ok()?, m.len()))
 }
 
-/// 読めるまで読み直す。フォルダの差し替えは、古いフォルダを消してから新しいものを置くので、
+/// 読めるまで読み直す。差し替えは、古いファイルを外してから新しいものを置くので、
 /// 途中ではファイルが欠けていて、読んでいる間に中身が入れ替わることもある
 fn open_settled(dir: &Path, method: Method) -> io::Result<(Tracker, Option<Stamp>)> {
     let mut seen = stamp(dir);

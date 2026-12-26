@@ -580,7 +580,6 @@ impl App {
         if !app.args.fake {
             engine::PREVIEW_PORT.store(app.cfg.preview_port, std::sync::atomic::Ordering::Relaxed);
             tools::preview();
-            app.check_library();
             watch::set(app.cfg.mv_source());
             watch::start();
         }
@@ -887,7 +886,8 @@ impl App {
                 self.lib.files = files;
                 self.refresh_library_items();
                 match then {
-                    EagleThen::CheckChanged => self.check_library(),
+                    // 読んでいる間に届いた Bg::Files は捨てているので、もう一度知らせてもらう
+                    EagleThen::CheckChanged => watch::rescan(),
                     EagleThen::Rebuild => self.rebuild_library(true),
                 }
             }
@@ -928,7 +928,8 @@ impl App {
         config::data_dir().join("ui-library.sig")
     }
 
-    /// 前に作ったときから動画が変わっていたら、照合データを作り直す
+    /// 前に作ったときから動画が変わっていたら、照合データを作り直す。
+    /// コピーの途中のファイルを解析しないよう、一覧が落ち着いて Bg::Files が届いたときだけ呼ぶ
     fn check_library(&mut self) {
         if !self.cfg.has_mv() || self.lib.loading {
             return;
@@ -1755,23 +1756,20 @@ impl App {
                 }
                 LibEvent::Finished { ok, missing, message } => {
                     self.lib.building = false;
-                    if missing {
-                        // 前の照合データを使い続ける。一覧が前と同じでも、つなぎ直したら Bg::Files が届いて作り直す
+                    // 作っている間に動画が増減したか、選び直されたか、見つからなくなった。
+                    // 一覧が落ち着いたら Bg::Files が届いて作り直す(いまできた分は使い回せる)
+                    if missing || self.lib.building_sig != self.library_sig() {
                         watch::rescan();
+                    }
+                    if missing {
                         self.refresh_library_items();
                         self.lib.message = "MV が見つからないので、照合データを更新しませんでした。ドライブをつなぎ直すと、自動で作り直します".into();
                         self.error = Some((self.lib.message.clone(), Instant::now()));
-                        return Task::none();
-                    }
-                    if ok {
+                    } else if ok {
                         self.on_library_built();
                     } else {
                         self.lib.message = format!("照合データを作れませんでした: {message}");
                         self.error = Some((self.lib.message.clone(), Instant::now()));
-                    }
-                    // 作っている間に動画が増減したか、選び直された。いまできた分は使い回せる
-                    if !self.lib.loading && self.lib.building_sig != self.library_sig() {
-                        self.rebuild_library(false);
                     }
                 }
             },
@@ -1787,7 +1785,7 @@ impl App {
                 // 選び直す前のフォルダの一覧が、遅れて届くことがある
                 if self.cfg.mv_source() == Some(source) && !self.lib.loading {
                     self.lib.files = files;
-                    // 作っている間に届いた分は、作り終えたときに確かめる
+                    // 作っている間に届いた分は、作り終えたあとにもう一度届く
                     if !self.lib.building {
                         self.lib.message.clear();
                         self.check_library();
