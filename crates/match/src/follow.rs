@@ -2,7 +2,8 @@
 //!
 //! - 追い始め: 第 1 候補が同じ曲・同じ位置(前の時点の推定を速度で進めた位置から START_TOL 秒以内)で 2 時点続いたとき。
 //!   同じ曲で SAME_TOL 秒以内の直線を既に追っていれば増やさない。追うのは MAX_LINES 本まで。
-//!   超えるときは、いまの hits が少ない直線、同じなら hits が 1 以上だった時点が少ない直線、それも同じなら古い直線をやめる
+//!   超えるときは、追い始める直線も含めて、いまの hits が少ない直線、同じなら hits が 1 以上だった時点が少ない直線、
+//!   それも同じなら古い直線をやめる(追い始める直線がいちばん少なければ、追い始めない)
 //! - 置き換え: 上位 3 候補に、同じ曲で直線のいまの位置から SAME_TOL 秒以内のものがあり、その候補の直線の hits が
 //!   いまの直線の hits 以上なら、直線をその候補のものにする
 //! - 数え方: 入力の直近 DET_WIN 秒のピーク対を直線の速度の仮説 alpha でハッシュにし、その曲のピーク対から引く。
@@ -92,14 +93,15 @@ impl Follower {
 
     /// 照合器の 1 時点ごとに呼ぶ。est は確信度の高い順の推定、alpha_of は仮説の番号 → テンポ倍率、
     /// peaks は直近 DET_WIN 秒の確定したピーク(時刻順)、now_frame は現在時刻のフレーム。
-    /// 戻り値は追っている直線(追い始めた順)。Err は pairs.bin を読めなかったとき(そのときは直線を増やさない)
+    /// 戻り値は追っている直線(追い始めた順)と、pairs.bin を読めなかったときのエラー。
+    /// 読めなかった曲の直線は増やさないが、追えている直線はそのまま返す
     pub fn update(
         &mut self,
         est: &[Estimate],
         alpha_of: impl Fn(usize) -> f64,
         peaks: &[Peak],
         now_frame: f64,
-    ) -> io::Result<Vec<Follow>> {
+    ) -> (Vec<Follow>, Option<io::Error>) {
         let det_from = (now_frame - DET_WIN / FRAME_SEC).floor() as i64;
         self.pairs.clear();
         make_pairs(peaks, DT_MAX_QUERY, Some((det_from, i64::MAX)), &mut self.pairs);
@@ -134,13 +136,13 @@ impl Follower {
                     Ok(pairs) => {
                         let mut l = Line { song: e.song, a: e.a, b: e.b, alpha: alpha_of(e.hyp), pairs, last_hit: now_frame, hits: 0, n_hit: 0 };
                         l.hits = self.count(&l, now_frame);
-                        if self.lines.len() >= MAX_LINES {
+                        self.lines.push(l);
+                        if self.lines.len() > MAX_LINES {
                             // 鳴っている曲の直線を残す: いま一致が少ないもの、同じならこれまで一致した時点が少ないもの、
-                            // それも同じなら古いものをやめる
+                            // それも同じなら古いものをやめる。追い始める直線も比べる(一致のない候補で、一致のある直線を押し出さない)
                             let i = (0..self.lines.len()).min_by_key(|&i| (self.lines[i].hits, self.lines[i].n_hit)).unwrap();
                             self.lines.remove(i);
                         }
-                        self.lines.push(l);
                     }
                     Err(x) => err = Some(x),
                 }
@@ -152,10 +154,7 @@ impl Follower {
 
         self.lines.retain(|l| (now_frame - l.last_hit) * FRAME_SEC < DROP_SEC);
         let out = self.lines.iter().map(|l| Follow { song: l.song, pos: l.pos(now_frame), speed: l.b, hits: l.hits }).collect();
-        match err {
-            Some(e) => Err(e),
-            None => Ok(out),
-        }
+        (out, err)
     }
 
     fn song_pairs(&mut self, song: usize) -> io::Result<Option<SongPairs>> {
@@ -245,7 +244,9 @@ mod tests {
     }
 
     fn step(f: &mut Follower, est: &[Estimate], peaks: &[Peak], now_frame: f64) -> Vec<Follow> {
-        f.update(est, |_| 1.0, peaks, now_frame).unwrap()
+        let (fl, err) = f.update(est, |_| 1.0, peaks, now_frame);
+        assert!(err.is_none());
+        fl
     }
 
     /// 2 時点続けて同じ直線を第 1 候補にして、追い始めさせる
@@ -379,6 +380,44 @@ mod tests {
     }
 
     #[test]
+    fn does_not_start_a_line_with_fewer_hits_than_both() {
+        let h = anchor_hash();
+        let (a0, a1, now) = (1000.0, 5000.0, 2000.0);
+        let anchors = [1800, 1900];
+        let s0: Vec<(u32, u32)> = anchors.iter().map(|&t| (h, (a0 as i64 + t) as u32)).collect();
+        let s1 = vec![(h, (a1 as i64 + 1900) as u32)];
+        let mut f = Follower::new(PairSource::Library(lib_of(&[s0, s1, vec![]])));
+        start(&mut f, 0, a0, now);
+        start(&mut f, 1, a1, now);
+        // 一致のない曲が第 1 候補で 2 時点続いても、一致のある 2 本(2 と 1)はどちらも残る
+        step(&mut f, &[est(2, 0.0, now)], &peaks_at(&anchors), now);
+        let fl = step(&mut f, &[est(2, 0.0, now)], &peaks_at(&anchors), now);
+        assert_eq!(fl.iter().map(|x| (x.song, x.hits)).collect::<Vec<_>>(), vec![(0, 2), (1, 1)]);
+    }
+
+    #[test]
+    fn returns_followed_lines_when_another_song_cannot_be_read() {
+        let h = anchor_hash();
+        let (a, now) = (1000.0, 2000.0);
+        let dir = std::env::temp_dir().join(format!("follow-test-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pairs.bin");
+        let mut w = PairsWriter::create(&path).unwrap();
+        w.push(&[(h, (a as i64 + 1900) as u32)]).unwrap();
+        w.push(&[]).unwrap();
+        w.finish().unwrap();
+        let mut f = Follower::new(PairSource::File(PairsFile::open(&dir, 2).unwrap().unwrap()));
+        start(&mut f, 0, a, now);
+        // 曲 0 を読んだあとで、ファイルを索引ごと切り詰める
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(16).unwrap();
+        f.update(&[est(1, 0.0, now)], |_| 1.0, &peaks_at(&[1900]), now);
+        let (fl, err) = f.update(&[est(1, 0.0, now)], |_| 1.0, &peaks_at(&[1900]), now);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.is_some());
+        assert_eq!(fl.iter().map(|x| (x.song, x.hits)).collect::<Vec<_>>(), vec![(0, 1)]);
+    }
+
+    #[test]
     fn drops_line_after_ten_seconds_without_hits() {
         let h = anchor_hash();
         let a = 1000.0;
@@ -425,8 +464,9 @@ mod tests {
         for c in q.chunks(SR as usize / 2) {
             let est = m.push(c);
             let now = m.now_frame();
-            let a = by_lib.update(&est, |h| m.hyps[h].alpha, m.recent_peaks(), now).unwrap();
-            let b = by_file.update(&est, |h| m.hyps[h].alpha, m.recent_peaks(), now).unwrap();
+            let (a, _) = by_lib.update(&est, |h| m.hyps[h].alpha, m.recent_peaks(), now);
+            let (b, err) = by_file.update(&est, |h| m.hyps[h].alpha, m.recent_peaks(), now);
+            assert!(err.is_none());
             assert_eq!(a, b);
             rows.push((m.samples_in() as f64 / SR as f64, a));
         }

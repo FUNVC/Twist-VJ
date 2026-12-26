@@ -52,8 +52,8 @@ impl Tracker {
 pub struct Step {
     /// 確信度の高い順
     pub est: Vec<Estimate>,
-    /// None は曲の直線を追っていない。Err は pairs.bin を読めなかった
-    pub follow: Option<io::Result<Vec<Follow>>>,
+    /// Follower::update の戻り値。None は曲の直線を追っていない
+    pub follow: Option<(Vec<Follow>, Option<io::Error>)>,
 }
 
 /// songs.json の (更新時刻, 大きさ)。照合データを差し替えると変わる
@@ -277,7 +277,8 @@ mod tests {
         let e = &step.est[0];
         assert_eq!(s.library().songs[e.song].name, "c");
         assert!((e.pos - s.t()).abs() < 0.1, "位置 {} 時刻 {}", e.pos, s.t());
-        let f = step.follow.unwrap().unwrap();
+        let (f, err) = step.follow.unwrap();
+        assert!(err.is_none());
         assert!(f.iter().any(|f| s.library().songs[f.song].name == "c" && f.hits >= 2), "差し替えた直後も曲を追っている: {f:?}");
 
         // 壊れた照合データに差し替えられても、前のもので続ける
