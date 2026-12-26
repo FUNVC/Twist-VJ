@@ -287,7 +287,7 @@ pub fn list_videos(dir: &str) -> Vec<PathBuf> {
                 if depth < 8 {
                     walk(&p, depth + 1, out);
                 }
-            } else if is_video(&p) {
+            } else if is_video(&p) && p.is_file() {
                 out.push(p);
             }
         }

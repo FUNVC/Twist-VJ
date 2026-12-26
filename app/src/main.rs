@@ -1753,8 +1753,16 @@ impl App {
                 LibEvent::Item { file, status, error } => {
                     self.lib.items.insert(norm(&file), LibItem { status, error });
                 }
-                LibEvent::Finished { ok, message } => {
+                LibEvent::Finished { ok, missing, message } => {
                     self.lib.building = false;
+                    if missing {
+                        // 前の照合データを使い続ける。一覧が前と同じでも、つなぎ直したら Bg::Files が届いて作り直す
+                        watch::rescan();
+                        self.refresh_library_items();
+                        self.lib.message = "MV が見つからないので、照合データを更新しませんでした。ドライブをつなぎ直すと、自動で作り直します".into();
+                        self.error = Some((self.lib.message.clone(), Instant::now()));
+                        return Task::none();
+                    }
                     if ok {
                         self.on_library_built();
                     } else {

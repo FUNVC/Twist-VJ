@@ -5,17 +5,20 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// build_library の終了コード: MV が見つからないので照合データを書かなかった
+const EXIT_MISSING: i32 = 3;
+
 /// 照合データを out_dir に作り、できたら install に差し替える(None なら差し替えずに捨てる)。
 /// reuse があれば、変わっていない MV は前の照合データを使い回す。list は動画のパスを 1 行ずつ書いた .txt
 pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, list: PathBuf, total: usize, reuse: Option<PathBuf>, out_dir: PathBuf, install: Option<PathBuf>) {
     std::thread::spawn(move || {
         bg::send(Bg::Library(LibEvent::Started { total }));
         if !builder.is_file() {
-            bg::send(Bg::Library(LibEvent::Finished { ok: false, message: format!("見つかりません: {}", builder.display()) }));
+            bg::send(Bg::Library(LibEvent::Finished { ok: false, missing: false, message: format!("見つかりません: {}", builder.display()) }));
             return;
         }
         let _ = std::fs::remove_dir_all(&out_dir);
-        let run = |json: bool| -> (bool, usize, String) {
+        let run = |json: bool| -> (Option<i32>, usize, String) {
             let mut c = Command::new(&builder);
             c.arg(&list).arg(&out_dir);
             if let Some(d) = &reuse {
@@ -27,7 +30,7 @@ pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, list: PathBuf, total: us
             c.env("FFMPEG", &ffmpeg).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut child = match hidden(&mut c).spawn() {
                 Ok(ch) => ch,
-                Err(e) => return (false, 0, e.to_string()),
+                Err(e) => return (None, 0, e.to_string()),
             };
             let mut err = child.stderr.take().unwrap();
             let et = std::thread::spawn(move || {
@@ -48,18 +51,19 @@ pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, list: PathBuf, total: us
                     }
                 }
             }
-            let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+            let code = child.wait().ok().and_then(|s| s.code());
             let e = et.join().unwrap_or_default();
             let last = e.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").to_string();
-            (ok, n, last)
+            (code, n, last)
         };
-        let (mut ok, n, mut msg) = run(true);
-        if !ok && n == 0 {
+        let (mut code, n, mut msg) = run(true);
+        if code != Some(0) && n == 0 {
             // --json を知らない古い版
             let r = run(false);
-            ok = r.0;
+            code = r.0;
             msg = r.2;
         }
+        let mut ok = code == Some(0);
         if ok {
             match &install {
                 Some(dst) => {
@@ -73,7 +77,7 @@ pub fn build_library(builder: PathBuf, ffmpeg: PathBuf, list: PathBuf, total: us
                 }
             }
         }
-        bg::send(Bg::Library(LibEvent::Finished { ok, message: msg }));
+        bg::send(Bg::Library(LibEvent::Finished { ok, missing: code == Some(EXIT_MISSING), message: msg }));
     });
 }
 

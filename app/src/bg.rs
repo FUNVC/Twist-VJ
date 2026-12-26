@@ -24,7 +24,8 @@ pub enum Conn {
 pub enum LibEvent {
     Started { total: usize },
     Item { file: String, status: String, error: Option<String> },
-    Finished { ok: bool, message: String },
+    /// missing は、MV が見つからない(ドライブが外れたなど)ので作らなかった
+    Finished { ok: bool, missing: bool, message: String },
 }
 
 #[derive(Debug, Clone)]

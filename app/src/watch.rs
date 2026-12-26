@@ -4,6 +4,7 @@
 use crate::bg::{self, Bg};
 use crate::eagle;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -17,9 +18,15 @@ pub enum Source {
 }
 
 static SOURCE: Mutex<Option<Source>> = Mutex::new(None);
+static RESCAN: AtomicBool = AtomicBool::new(false);
 
 pub fn set(source: Option<Source>) {
     *SOURCE.lock().unwrap() = source;
+}
+
+/// 次に一覧を読めたとき、前と同じでも知らせる
+pub fn rescan() {
+    RESCAN.store(true, Ordering::Relaxed);
 }
 
 pub fn start() {
@@ -32,6 +39,9 @@ pub fn start() {
                 w = source.map(Watcher::new);
             }
             if let Some(w) = &mut w {
+                if RESCAN.swap(false, Ordering::Relaxed) {
+                    w.sent = None;
+                }
                 if let Some(files) = w.poll() {
                     bg::send(Bg::Files(w.source.clone(), files));
                 }
@@ -161,6 +171,14 @@ mod tests {
 
         let b = item("b", r#"["mv"]"#);
         assert_eq!((w.poll(), w.poll(), w.poll()), (None, Some(vec![a.clone(), b.clone()]), None));
+
+        // ドライブが外れて、同じ中身のままつなぎ直された
+        let away = lib.with_extension("away");
+        std::fs::rename(&lib, &away).unwrap();
+        w.sent = None;
+        assert_eq!((w.poll(), w.poll()), (None, None), "外れている間は知らせない");
+        std::fs::rename(&away, &lib).unwrap();
+        assert_eq!((w.poll(), w.poll()), (Some(vec![a.clone(), b.clone()]), None), "一覧が前と同じでも知らせる");
 
         // 書いている途中で読めないときは、前の一覧を消さずに待つ
         std::fs::write(lib.join("metadata.json"), "{").unwrap();

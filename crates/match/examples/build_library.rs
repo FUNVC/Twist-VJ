@@ -12,6 +12,8 @@
 //! 曲の順(= 曲番号)はパスの文字列の順(Python の build_library.py を WSL で走らせたときと同じ)。
 //! MV フォルダには書き込まない。
 //! <MVフォルダ> の代わりに、動画のパスを 1 行ずつ書いた UTF-8 の .txt を渡すと、その動画だけを使う。
+//!
+//! 音声を取り出せない MV は外して続ける。解析している間に MV がなくなったら(ドライブが外れたなど)、照合データを書かずに終了コード 3 で終わる。
 
 mod common;
 
@@ -30,6 +32,9 @@ use matcher::{HashKind, PairsFile, SongHashes, SongInfo, SR};
 /// これより多いと 20 ビットは偶然の一致が増えすぎて、演奏中の照合のメモリと処理が重くなる(1010 曲で 13 GB、2700 曲で実時間に追いつかない)
 const PAIR20_MAX_SONGS: usize = 500;
 
+/// 終了コード: MV が見つからないので照合データを書かなかった(操作画面の app/src/tools.rs が見る)
+const EXIT_MISSING: i32 = 3;
+
 const VIDEO_EXT: [&str; 6] = ["mp4", "mkv", "mov", "webm", "avi", "m4v"];
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -39,7 +44,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         if p.is_dir() {
             walk(&p, out);
         } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-            if VIDEO_EXT.contains(&ext.to_ascii_lowercase().as_str()) {
+            if VIDEO_EXT.contains(&ext.to_ascii_lowercase().as_str()) && p.is_file() {
                 out.push(p);
             }
         }
@@ -238,20 +243,32 @@ fn main() {
     let mut tmp_w = (kind == HashKind::Triplet32).then(|| io::BufWriter::new(fs::File::create(&tmp).expect("一時ファイルを作れない")));
     let mut tmp_pos = 0u64;
     let next = AtomicUsize::new(0);
+    let mut missing = None;
     std::thread::scope(|sc| {
         let (tx, rx) = mpsc::channel();
         for _ in 0..jobs.min(todo.len()) {
             let (tx, next, todo, videos) = (tx.clone(), &next, &todo, &videos);
             sc.spawn(move || {
                 while let Some(&(vi, stamp)) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let _ = tx.send((vi, analyze(&videos[vi], stamp, kind)));
+                    let r = analyze(&videos[vi], stamp, kind);
+                    // 読んでいる途中でドライブが外れると、ffmpeg が途中までの音で正常に終わることがあるので、成功していても確かめる
+                    let gone = fs::metadata(&videos[vi]).is_err();
+                    if gone {
+                        next.store(todo.len(), Ordering::Relaxed);
+                    }
+                    let _ = tx.send((vi, gone, r));
                 }
             });
         }
         drop(tx);
-        for (vi, r) in rx {
+        for (vi, gone, r) in rx {
             let v = &videos[vi];
             let fname = v.file_name().unwrap().to_string_lossy();
+            if gone {
+                report(vi, v, "failed", "MV が見つからない");
+                missing = Some(v);
+                continue;
+            }
             match r {
                 Ok((s, h, pairs)) => {
                     say!("[{vi}] {fname}: {:.1}s ピーク {:.0}/s ハッシュ {:.0}/s", s.duration, s.n_peaks as f64 / s.duration, s.n_hashes as f64 / s.duration);
@@ -274,6 +291,15 @@ fn main() {
         }
     });
 
+    if let Some(v) = missing {
+        if let Some(w) = tmp_w {
+            drop(w);
+            let _ = fs::remove_file(&tmp);
+        }
+        eprintln!("MV が見つからないので、照合データを書かない: {}", v.display());
+        std::process::exit(EXIT_MISSING);
+    }
+
     let mut songs = Vec::new();
     let mut hashes = Vec::new();
     let mut pairs_at = Vec::new();
@@ -281,6 +307,11 @@ fn main() {
         songs.push(s);
         hashes.push(h);
         pairs_at.extend(at);
+    }
+    // 1 曲も使えない照合データで、使える照合データを置き換えさせない
+    if songs.is_empty() {
+        eprintln!("音声を取り出せた MV が 1 本もないので、照合データを書かない");
+        std::process::exit(1);
     }
     for (i, s) in songs.iter_mut().enumerate() {
         s.id = i;

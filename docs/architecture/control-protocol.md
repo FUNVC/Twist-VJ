@@ -82,7 +82,7 @@
 
 ## 照合の側に足すもの
 `docs/tasks/005-live-quick-build.md` の行に、任意の項目 `"level_db"`(その塊の入力の最大、dBFS)を足す。なくても動くこと。
-照合データの作成(`build_library`)には `--json` を足し、1曲ごとに `{"file":"…","status":"done"|"failed","error":"…","index":3,"total":30}` を標準出力に書く(UI のライブラリ表示用)。
+照合データの作成(`build_library`)には `--json` を足し、1曲ごとに `{"file":"…","status":"done"|"failed","error":"…","index":3,"total":30}` を標準出力に書く(UI のライブラリ表示用)。終了コードは、照合データを書けたら 0、作っている間に MV が見つからなくなって書かなかったら 3、ほかの失敗は 1 か 2。
 
 ---
 
