@@ -9,10 +9,10 @@
 //! 出力(標準出力。docs/tasks/005-live-quick-build.md の「プロセス間の約束」):
 //!   {"t": 入力開始からの秒, "epoch": その最後のサンプルがマイクに入った UNIX 秒,
 //!    "cands": [{"song", "file", "pos", "speed", "conf"}, ...最大 3],
-//!    "follow": [{"song", "pos", "speed", "hits"}, ...最大 2],
+//!    "follow": [{"song", "file", "pos", "speed", "hits"}, ...最大 2],
 //!    "tempo": {"bpm", "beat_epoch", "conf"} または null}
 //!   follow は追っている曲の直線(docs/architecture/adr/0006-unlock-by-following-locked-song.md、matcher::Follower)。
-//!   song は cands の song と同じ、pos はその行の時点の原曲の位置 [s]、speed は直線の速度、hits は直近の一致数(整数)。
+//!   song と file は cands と同じ、pos はその行の時点の原曲の位置 [s]、speed は直線の速度、hits は直近の一致数(整数)。
 //!   追っている直線がなければ []。32 ビットの照合データで pairs.bin がなければ、follow の項目そのものを書かない
 //!   tempo は docs/architecture/control-protocol.md の「追加 v1.1」。照合が当たっているかに関係なく常に解析する
 //!   (matcher::TempoTracker)。beat_epoch は拍の頭の 1 つ(その行の最後のサンプル以前で最も新しいもの)の音の位置を
@@ -191,16 +191,18 @@ impl Engine {
         };
         let follow_json = self.follower.as_mut().map(|f| {
             let m = &self.matcher;
-            let fl = f.update(&est, |h| m.hyps[h].alpha, m.recent_peaks(), m.now_frame()).unwrap_or_else(|e| {
+            let (fl, err) = f.update(&est, |h| m.hyps[h].alpha, m.recent_peaks(), m.now_frame());
+            if let Some(e) = err {
                 log(&format!("pairs.bin を読めない: {e}"));
-                Vec::new()
-            });
+            }
             let items: Vec<String> = fl
                 .iter()
                 .map(|x| {
+                    let s = self.lib.songs.get(x.song);
                     format!(
-                        "{{\"song\": {}, \"pos\": {}, \"speed\": {}, \"hits\": {}}}",
-                        common::json_str(self.lib.songs.get(x.song).map(|s| s.name.as_str()).unwrap_or("")),
+                        "{{\"song\": {}, \"file\": {}, \"pos\": {}, \"speed\": {}, \"hits\": {}}}",
+                        common::json_str(s.map(|s| s.name.as_str()).unwrap_or("")),
+                        common::json_str(s.map(|s| s.path.as_str()).unwrap_or("")),
                         common::num(x.pos, 4),
                         common::num(x.speed, 6),
                         x.hits
