@@ -577,6 +577,7 @@ impl App {
         let mut opts = app.engine_opts();
         opts.fake_port = fake_port;
         engine::start(opts);
+        app.request_thumbs();
         if !app.args.fake {
             engine::PREVIEW_PORT.store(app.cfg.preview_port, std::sync::atomic::Ordering::Relaxed);
             tools::preview();
