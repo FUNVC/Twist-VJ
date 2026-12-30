@@ -52,15 +52,20 @@ live:
   --tempo-log           テンポの解析値が届くたびに、使った値と拍の頭のずれを標準エラーに書く
   --tempo-hold-sec 2    テンポの解析値がこの秒数来なければ hold(最後のテンポのまま進める)
   (計測:10 秒ごとに標準エラーへ「計測(直近10秒)」の行。state.output にも frame_ms_p95 などを足す)
-  (live の既定:--theta 8 --lose-theta 5 --lose-sec 3 --settle-n 5 --reanalysis-n 5 --interval 15 --absorb-sec 2)
+  (live の既定:--theta 8 --lose-theta 5 --lose-cands-sec 3 --settle-n 5 --reanalysis-n 5 --interval 15 --absorb-sec 2)
 
 共通:
   --method ABC          照合の方式(results/<mode>__<cond>__<method>.jsonl)
   --theta 8             確信度のしきい値
   --persist-sec 1.5     持続条件(結果 0.5 秒ごと → 3 時点)
   --settle-sec 5        ロックから速度を更新し続ける時間
-  --lose-sec 2          支持が途絶えて黒に戻すまで
-  --lose-theta θ        支持とみなす確信度(既定は --theta と同じ)
+  --lose-sec 6          照合の行に follow が来ているロックで、支え(hits が --lose-hits 以上)が途絶えて黒に戻すまで(ADR 0006)
+  --lose-zero-sec 3     follow が来ているロックで、hits が 1 以上のものが途絶えて黒に戻すまで
+  --lose-hits 2         支えとみなす hits
+  --lose-hold-sec 4     別の曲が第 1 候補に出ている間、外すのを待つ最大の秒数(0 = 待たない)
+  --lose-hold-theta 6   その第 1 候補の確信度
+  --lose-cands-sec 2    follow が一度も来ていないロックで、支持が途絶えて黒に戻すまで
+  --lose-theta θ        候補で支持とみなす確信度(既定は --theta と同じ)
   --absorb-sec 1.0      補正の差を吸収する時間(0 = 飛ばす)
   --absorb-max-ms 300   吸収する差の上限(越えたら飛ばす)
   --reanalysis-n 1      再解析に使う結果の数(1 = その時点の結果。N = 直近 N 個の中央値)
@@ -148,7 +153,12 @@ fn common(a: &Args) -> Result<(Params, PlayerCfg), String> {
         theta: a.f("--theta", 8.0)?,
         persist_n: ((a.f("--persist-sec", 1.5)? / chunk).round() as usize).max(1),
         settle_sec: a.f("--settle-sec", 5.0)?,
-        lose_sec: a.f("--lose-sec", 2.0)?,
+        lose_sec: a.f("--lose-sec", 6.0)?,
+        lose_cands_sec: a.f("--lose-cands-sec", 2.0)?,
+        lose_hits: a.f("--lose-hits", 2.0)? as u32,
+        lose_zero_sec: a.f("--lose-zero-sec", 3.0)?,
+        lose_hold_sec: a.f("--lose-hold-sec", 4.0)?,
+        lose_hold_theta: a.f("--lose-hold-theta", 6.0)?,
         absorb_sec: a.f("--absorb-sec", 1.0)?,
         absorb_max: a.f("--absorb-max-ms", 300.0)? / 1000.0,
         lose_theta: a.f("--lose-theta", a.f("--theta", 8.0)?)?,
@@ -172,9 +182,10 @@ fn common(a: &Args) -> Result<(Params, PlayerCfg), String> {
     Ok((p, cfg))
 }
 
-const COMMON: [&str; 16] = [
+const COMMON: [&str; 21] = [
     "--settle-n",
     "--lose-theta",
+    "--lose-cands-sec", "--lose-hits", "--lose-zero-sec", "--lose-hold-sec", "--lose-hold-theta",
     "--reanalysis-n",
     "--mode", "--cond", "--method", "--theta", "--persist-sec", "--settle-sec", "--lose-sec", "--absorb-sec", "--absorb-max-ms", "--fade-sec", "--size",
     "--queue", "--help",
@@ -182,11 +193,16 @@ const COMMON: [&str; 16] = [
 
 fn header(p: &Params, c: &PlayerCfg, method: &str) -> String {
     format!(
-        "方式 {method}、しきい値 {}、持続 {} 時点、ロック直後の速度更新 {} 秒、外す {} 秒・確信度 {}、再解析に使う結果 {} 個、ロック直後に使う結果 {} 個、吸収 {} 秒・上限 {} ms、フェード {} 秒、デコード {}x{}、先読み {} 枚",
+        "方式 {method}、しきい値 {}、持続 {} 時点、ロック直後の速度更新 {} 秒、外す(follow あり)支え {} 秒・hits {}・hits 1 以上 {} 秒・候補待ち {} 秒(確信度 {})、外す(follow なし){} 秒・確信度 {}、再解析に使う結果 {} 個、ロック直後に使う結果 {} 個、吸収 {} 秒・上限 {} ms、フェード {} 秒、デコード {}x{}、先読み {} 枚",
         p.theta,
         p.persist_n,
         p.settle_sec,
         p.lose_sec,
+        p.lose_hits,
+        p.lose_zero_sec,
+        p.lose_hold_sec,
+        p.lose_hold_theta,
+        p.lose_cands_sec,
         p.lose_theta,
         p.reanalysis_n,
         p.settle_n,
@@ -282,7 +298,7 @@ fn real_main() -> Result<(), String> {
             let d = |k: &str, v: f64| a.f(k, v);
             let (mut params, pcfg) = common(&a)?;
             params.lose_theta = d("--lose-theta", 5.0)?;
-            params.lose_sec = d("--lose-sec", 3.0)?;
+            params.lose_cands_sec = d("--lose-cands-sec", 3.0)?;
             params.settle_n = (d("--settle-n", 5.0)? as usize).max(1);
             params.reanalysis_n = (d("--reanalysis-n", 5.0)? as usize).max(1);
             params.absorb_sec = d("--absorb-sec", 2.0)?;

@@ -1,7 +1,7 @@
 //! 入力の読み込み: 正解(truth.json)、照合の結果(results/*.jsonl)、照合データの曲一覧(library/songs.json)、
 //! MV フォルダの中の動画ファイル。
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -52,11 +52,26 @@ pub struct Cand {
     pub conf: f64,
 }
 
+/// 照合の側がロック中の曲を追って数えた一致(ADR 0006)
+#[derive(Deserialize, Clone, Debug)]
+pub struct Follow {
+    pub song: i64,
+    pub pos: f64,
+    pub hits: u32,
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct Rec {
     /// この結果が出た時刻(ミックスの時刻)。この時刻に届いたものとして扱う
     pub t: f64,
     pub cands: Vec<Cand>,
+    /// 項目がない行と、形が違う行は None(形が違っても行は捨てない)。空の配列は Some
+    #[serde(default, deserialize_with = "lenient_follow")]
+    pub follow: Option<Vec<Follow>>,
+}
+
+fn lenient_follow<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Follow>>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -149,4 +164,24 @@ pub fn load(work: &Path, mvdir: &Path, mode: &str, cond: &str, method: &str) -> 
     }
     let wav = work.join("mixes").join(mode).join(format!("{cond}.wav"));
     Ok(Inputs { mode: mode.into(), cond: cond.into(), truth, recs, songs, mv, wav, results_path, notes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rec_follow() {
+        let r: Rec = serde_json::from_str(r#"{"t":1.0,"cands":[],"follow":[{"song":3,"pos":45.6,"speed":1.03,"hits":7}]}"#).unwrap();
+        let f = r.follow.unwrap();
+        assert_eq!((f[0].song, f[0].hits), (3, 7));
+        let r: Rec = serde_json::from_str(r#"{"t":1.0,"cands":[]}"#).unwrap();
+        assert!(r.follow.is_none());
+        let r: Rec = serde_json::from_str(r#"{"t":1.0,"cands":[],"follow":[]}"#).unwrap();
+        assert_eq!(r.follow.unwrap().len(), 0);
+        for bad in [r#""x""#, "null", r#"[{"song":3,"pos":1.0}]"#, r#"[{"song":3,"pos":1.0,"hits":-1}]"#] {
+            let r: Rec = serde_json::from_str(&format!(r#"{{"t":1.0,"cands":[],"follow":{bad}}}"#)).unwrap();
+            assert!(r.follow.is_none(), "{bad}");
+        }
+    }
 }

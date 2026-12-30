@@ -4,6 +4,7 @@
 mod beat;
 mod bg;
 mod config;
+mod eagle;
 mod engine;
 mod fake;
 mod pace;
@@ -13,6 +14,7 @@ mod protocol;
 mod tokens;
 mod tools;
 mod view;
+mod watch;
 
 use bg::{Bg, Conn, LibEvent};
 use config::{Clip, Config, SetFile, SetLayer};
@@ -51,6 +53,7 @@ pub struct Args {
     /// 確かめる用:閉じるときの確認の帯を出した状態で始める
     pub show_close_bar: bool,
     /// 012:確かめる用。テンポの補正の帯を開いた状態で始める
+    pub eagle_open: bool,
     pub tempo_open: bool,
     /// 確かめる用:ホバー中のクリップ・メニューを開いたクリップ(レイヤーID:番号)
     pub hover_clip: Option<(String, usize)>,
@@ -84,6 +87,7 @@ const USAGE: &str = "使い方: app [オプション]
   --scale <倍率>          表示倍率を掛ける(1.25・1.5 など)
   --show-close-bar        閉じるときの確認の帯を出した状態で始める
   --tempo-open            テンポの補正の帯を開いた状態で始める(狭い画面のとき)
+  --eagle-open            Eagle のフォルダを選ぶ画面を開いた状態で始める
   --hover-clip <ID:番号>  そのクリップにホバーしている状態で始める(--clip-menu <ID:番号> で右クリックのメニュー)
   --stop-engine-on-exit   終わるときにエンジンも止める
   --perf-log <ファイル>   操作画面の計測(描画の回数など)を 10 秒ごとに書く
@@ -168,6 +172,7 @@ fn parse_args() -> Args {
             "--scale" => a.scale = next(&mut i).and_then(|s| s.parse().ok()).filter(|x: &f32| *x > 0.0).unwrap_or(1.0),
             "--show-close-bar" => a.show_close_bar = true,
             "--tempo-open" => a.tempo_open = true,
+            "--eagle-open" => a.eagle_open = true,
             "--hover-clip" => a.hover_clip = next(&mut i).as_deref().and_then(parse_clip_ref),
             "--clip-menu" => a.clip_menu = next(&mut i).as_deref().and_then(parse_clip_ref),
             "--perf-log" => a.perf_log = next(&mut i).map(PathBuf::from),
@@ -252,6 +257,24 @@ impl Paths {
     }
 }
 
+/// Eagle のフォルダを選ぶ画面
+#[derive(Debug, Default)]
+pub struct EaglePicker {
+    pub library: PathBuf,
+    /// None は読み込み中
+    pub index: Option<Result<std::sync::Arc<eagle::Index>, String>>,
+    pub folder: Option<String>,
+    pub subfolders: bool,
+}
+
+/// 設定してある Eagle のフォルダを読み終えたあとにすること
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EagleThen {
+    /// 前に作ったときから変わっていれば作り直す
+    CheckChanged,
+    Rebuild,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LibItem {
     pub status: String,
@@ -265,6 +288,12 @@ pub struct Library {
     pub building: bool,
     pub total: usize,
     pub message: String,
+    /// Eagle のライブラリを読んでいる(files はまだ空)
+    pub loading: bool,
+    /// 作っている照合データの元(作っている間に動画が増減したか、選び直されたかを見分ける)
+    pub building_sig: String,
+    /// 作り始める前に照合できた曲
+    pub before: HashSet<String>,
 }
 
 impl Library {
@@ -320,6 +349,13 @@ pub enum Msg {
     ToggleLibrary,
     // 設定
     PickMvDir,
+    /// Eagle のフォルダを選ぶ画面を開く・閉じる
+    OpenEagle,
+    CloseEagle,
+    EagleLibrary(PathBuf),
+    EagleFolder(String),
+    EagleSubfolders(bool),
+    UseEagleFolder,
     PickGenericDir,
     SetDevice(String),
     RefreshDevices,
@@ -400,7 +436,9 @@ pub struct App {
     /// 汎用素材のフォルダの動画の本数
     pub generic_count: usize,
     pub lib: Library,
-    pub swap_pending: bool,
+    pub eagle_libraries: Vec<PathBuf>,
+    pub eagle_picker: Option<EaglePicker>,
+    pub eagle_then: Option<EagleThen>,
     pub hover_layer: Option<String>,
     /// 並べ替えのためにドラッグしているレイヤー
     pub dragging: Option<String>,
@@ -461,6 +499,7 @@ impl App {
         }
         if args.first_run {
             cfg.mv_dir.clear();
+            cfg.eagle = None;
         }
         let now = Instant::now();
         let args_show_close = args.show_close_bar;
@@ -495,7 +534,9 @@ impl App {
             lib_songs: 0,
             generic_count: 0,
             lib: Library::default(),
-            swap_pending: false,
+            eagle_libraries: eagle::libraries(),
+            eagle_picker: None,
+            eagle_then: None,
             dragging: None,
             hover_clip: args_hover.clone(),
             hover_layer: args_hover.map(|(l, _)| l),
@@ -527,7 +568,7 @@ impl App {
             win_width: 1600.0,
             perf: perf::Rates::default(),
         };
-        app.refresh_library_list();
+        app.refresh_library_list(EagleThen::CheckChanged);
         app.refresh_counts();
         pace::set_preview_fps(app.cfg.preview_fps);
         app.refresh_missing();
@@ -539,7 +580,11 @@ impl App {
         if !app.args.fake {
             engine::PREVIEW_PORT.store(app.cfg.preview_port, std::sync::atomic::Ordering::Relaxed);
             tools::preview();
-            app.check_library_on_start();
+            watch::set(app.cfg.mv_source());
+            watch::start();
+        }
+        if app.args.eagle_open {
+            let _ = app.handle(Msg::OpenEagle);
         }
         // 偽のエンジンのときも、照合の側の実行ファイルがあれば本物の一覧を出す
         if app.paths.matcher.is_file() {
@@ -693,22 +738,16 @@ impl App {
             latency_ms: self.cfg.latency_ms,
             reanalysis_sec: self.cfg.reanalysis_sec,
             port: self.cfg.engine_port,
-            hold: !lib_ok || self.lib.building,
-            swap_library: None,
+            hold: !lib_ok,
         }
     }
 
-    fn restart_engine(&mut self, swap: Option<PathBuf>) {
+    fn restart_engine(&mut self) {
         if self.args.fake {
             self.notice("偽のエンジンでは起動し直しません");
             return;
         }
-        let mut o = self.engine_opts();
-        if swap.is_some() {
-            o.hold = false;
-        }
-        o.swap_library = swap;
-        engine::control(engine::Ctl::Restart(o));
+        engine::control(engine::Ctl::Restart(self.engine_opts()));
     }
 
     fn refresh_counts(&mut self) {
@@ -781,15 +820,29 @@ impl App {
     }
 
     pub fn first_run(&self) -> bool {
-        self.cfg.mv_dir.is_empty()
+        !self.cfg.has_mv()
     }
 
     fn notice(&mut self, s: impl Into<String>) {
         self.notice = Some((s.into(), Instant::now()));
     }
 
-    fn refresh_library_list(&mut self) {
-        self.lib.files = if self.cfg.mv_dir.is_empty() { vec![] } else { config::list_videos(&self.cfg.mv_dir) };
+    /// Eagle のフォルダのときは裏で読み、読み終えてから then をする(on_eagle)
+    fn refresh_library_list(&mut self, then: EagleThen) {
+        if let Some(e) = &self.cfg.eagle {
+            self.lib.files.clear();
+            self.lib.loading = true;
+            self.eagle_then = Some(then);
+            eagle::load(e.library.clone());
+        } else {
+            self.lib.loading = false;
+            self.eagle_then = None;
+            self.lib.files = config::list_videos(&self.cfg.mv_dir);
+        }
+        self.refresh_library_items();
+    }
+
+    fn refresh_library_items(&mut self) {
         if !self.lib.building {
             self.lib.items.clear();
             for f in tools::library_files(&self.paths.library) {
@@ -810,17 +863,75 @@ impl App {
                 .unwrap_or(0);
             s.push_str(&format!("{}|{len}|{t}\n", f.display()));
         }
-        s.push_str(&self.cfg.mv_dir);
+        s.push_str(&match &self.cfg.eagle {
+            Some(e) => format!("eagle|{}|{}|{}", e.library.display(), e.folder, e.subfolders),
+            None => self.cfg.mv_dir.clone(),
+        });
         s
+    }
+
+    fn on_eagle(&mut self, library: PathBuf, r: Result<std::sync::Arc<eagle::Index>, String>) {
+        if let Some(p) = self.eagle_picker.as_mut().filter(|p| p.library == library) {
+            p.index = Some(r.clone());
+        }
+        let Some(src) = self.cfg.eagle.clone().filter(|e| e.library == library) else { return };
+        let Some(then) = self.eagle_then.take() else { return };
+        self.lib.loading = false;
+        let files = r.and_then(|ix| match ix.folder(&src.folder) {
+            Some(f) => Ok(ix.files(f, src.subfolders)),
+            None => Err(format!("Eagle にフォルダ「{}」が見つかりません", src.label)),
+        });
+        match files {
+            Ok(files) => {
+                self.lib.files = files;
+                self.refresh_library_items();
+                match then {
+                    // 読んでいる間に届いた Bg::Files は捨てているので、もう一度知らせてもらう
+                    EagleThen::CheckChanged => watch::rescan(),
+                    EagleThen::Rebuild => self.rebuild_library(true),
+                }
+            }
+            // 前に作った照合データはそのまま使う
+            Err(e) => {
+                self.lib.message = e.clone();
+                self.error = Some((e, Instant::now()));
+            }
+        }
+    }
+
+    fn use_eagle_folder(&mut self) {
+        let Some(p) = &self.eagle_picker else { return };
+        let (Some(Ok(ix)), Some(id)) = (&p.index, &p.folder) else { return };
+        let Some(f) = ix.folder(id) else { return };
+        if !(1..=eagle::MAX_VIDEOS).contains(&f.count(p.subfolders)) {
+            return;
+        }
+        let src = eagle::Source { library: ix.library.clone(), folder: f.id.clone(), label: f.path.clone(), subfolders: p.subfolders };
+        let files = ix.files(f, p.subfolders);
+        self.eagle_picker = None;
+        if self.cfg.eagle.as_ref() == Some(&src) {
+            return;
+        }
+        self.cfg.eagle = Some(src);
+        self.cfg.save();
+        watch::set(self.cfg.mv_source());
+        self.eagle_then = None;
+        self.lib.loading = false;
+        self.lib.files = files;
+        self.refresh_library_items();
+        self.refresh_counts();
+        self.lib.message = format!("動画が {} 本見つかりました", self.lib.files.len());
+        self.rebuild_library(false);
     }
 
     fn sig_path() -> PathBuf {
         config::data_dir().join("ui-library.sig")
     }
 
-    /// 起動時:MV のフォルダが変わっていたら照合データを作り直す
-    fn check_library_on_start(&mut self) {
-        if self.cfg.mv_dir.is_empty() {
+    /// 前に作ったときから動画が変わっていたら、照合データを作り直す。
+    /// コピーの途中のファイルを解析しないよう、一覧が落ち着いて Bg::Files が届いたときだけ呼ぶ
+    fn check_library(&mut self) {
+        if !self.cfg.has_mv() || self.lib.loading {
             return;
         }
         let sig = self.library_sig();
@@ -832,24 +943,74 @@ impl App {
             None if lib_ok => {
                 let _ = std::fs::write(Self::sig_path(), &sig);
             }
-            _ => self.rebuild_library(),
+            _ => self.rebuild_library(false),
         }
     }
 
-    fn rebuild_library(&mut self) {
-        if self.cfg.mv_dir.is_empty() || self.lib.building {
+    /// full は、変わっていない MV も解析し直す
+    fn rebuild_library(&mut self, full: bool) {
+        if !self.cfg.has_mv() || self.lib.building || self.lib.loading {
             return;
         }
         if self.lib.files.is_empty() {
-            self.lib.message = format!("このフォルダに動画が見つかりません: {}", self.cfg.mv_dir);
+            self.lib.message = format!("このフォルダに動画が見つかりません: {}", self.cfg.mv_label());
             self.error = Some((self.lib.message.clone(), Instant::now()));
             return;
         }
+        let list = config::data_dir().join("library-files.txt");
+        let body: String = self.lib.files.iter().map(|f| format!("{}\n", f.display())).collect();
+        if let Err(e) = std::fs::write(&list, body) {
+            self.error = Some((format!("照合データを作れませんでした: {e}"), Instant::now()));
+            return;
+        }
+        let reuse = (!full && self.paths.library.join("songs.json").is_file()).then(|| self.paths.library.clone());
         self.lib.building = true;
-        self.lib.items.clear();
+        self.lib.building_sig = self.library_sig();
+        self.lib.before = self.lib.items.drain().filter(|(_, i)| i.status == "done").map(|(f, _)| f).collect();
         self.lib.message = "照合データを作っています".into();
         let tmp = config::data_dir().join("library.new");
-        tools::build_library(self.paths.builder.clone(), self.paths.ffmpeg.clone(), self.cfg.mv_dir.clone(), tmp);
+        // 偽のエンジンのときは本物の照合データを書き換えない
+        let install = (!self.args.fake).then(|| self.paths.library.clone());
+        tools::build_library(self.paths.builder.clone(), self.paths.ffmpeg.clone(), list, self.lib.files.len(), reuse, tmp, install);
+    }
+
+    fn on_library_built(&mut self) {
+        self.lib.items.retain(|_, v| v.status != "analyzing");
+        if self.args.fake {
+            self.lib.message = "照合データを作りました(偽のエンジンでは使いません)".into();
+            return;
+        }
+        let _ = std::fs::write(Self::sig_path(), &self.lib.building_sig);
+        if self.lib.items.is_empty() {
+            // --json を知らない版:作り終えたら songs.json から読む
+            self.refresh_library_items();
+        }
+        let added: Vec<String> = self
+            .lib
+            .files
+            .iter()
+            .map(|f| f.to_string_lossy())
+            .filter(|f| {
+                let k = norm(f);
+                !self.lib.before.contains(&k) && self.lib.items.get(&k).is_some_and(|i| i.status == "done")
+            })
+            .map(|f| file_stem(&f))
+            .collect();
+        self.lib.message = if self.lib.before.is_empty() {
+            "照合データを作りました".into()
+        } else if added.is_empty() {
+            "照合データを更新しました".into()
+        } else {
+            let rest = if added.len() > 3 { " ほか" } else { "" };
+            let m = format!("MV を {} 曲追加しました: {}{rest}", added.len(), added[..added.len().min(3)].join("、"));
+            // 「起動し直す」の案内などが出ていれば消さない(曲名はライブラリの欄に出る)
+            if self.notice.is_none() {
+                self.notice(m.clone());
+            }
+            m
+        };
+        self.refresh_counts();
+        engine::control(engine::Ctl::LibraryReady(self.engine_opts()));
     }
 
     pub fn layer_state(&self, id: &str) -> Option<&protocol::Layer> {
@@ -1231,6 +1392,30 @@ impl App {
                 self.cfg.save();
             }
             Msg::PickMvDir => tools::pick("mv_dir", true, &self.cfg.mv_dir),
+            Msg::OpenEagle => {
+                let cur = self.cfg.eagle.as_ref().filter(|e| self.eagle_libraries.contains(&e.library));
+                let Some(library) = cur.map(|e| e.library.clone()).or_else(|| self.eagle_libraries.first().cloned()) else { return Task::none() };
+                eagle::load(library.clone());
+                self.eagle_picker = Some(EaglePicker { library, index: None, folder: cur.map(|e| e.folder.clone()), subfolders: cur.is_none_or(|e| e.subfolders) });
+            }
+            Msg::CloseEagle => self.eagle_picker = None,
+            Msg::EagleLibrary(library) => {
+                if let Some(p) = &mut self.eagle_picker {
+                    eagle::load(library.clone());
+                    *p = EaglePicker { library, index: None, folder: None, subfolders: p.subfolders };
+                }
+            }
+            Msg::EagleFolder(id) => {
+                if let Some(p) = &mut self.eagle_picker {
+                    p.folder = Some(id);
+                }
+            }
+            Msg::EagleSubfolders(on) => {
+                if let Some(p) = &mut self.eagle_picker {
+                    p.subfolders = on;
+                }
+            }
+            Msg::UseEagleFolder => self.use_eagle_folder(),
             Msg::PickGenericDir => tools::pick("generic_dir", true, &self.cfg.generic_dir),
             Msg::SetDevice(d) => {
                 // 一覧の文字はそのまま機器の名前(先頭の「既定の入力」だけは空 = 既定)
@@ -1261,11 +1446,11 @@ impl App {
             }
             Msg::ApplyRestart => {
                 self.cfg.save();
-                self.restart_engine(None);
+                self.restart_engine();
             }
             Msg::RebuildLibrary => {
-                self.refresh_library_list();
-                self.rebuild_library();
+                self.refresh_library_list(EagleThen::Rebuild);
+                self.rebuild_library(true);
             }
             Msg::StopEngine => engine::control(engine::Ctl::Stop),
             Msg::HoverLayer(l) => self.hover_layer = l,
@@ -1572,24 +1757,19 @@ impl App {
                 LibEvent::Item { file, status, error } => {
                     self.lib.items.insert(norm(&file), LibItem { status, error });
                 }
-                LibEvent::Finished { ok, message } => {
+                LibEvent::Finished { ok, missing, message } => {
                     self.lib.building = false;
-                    if ok {
-                        let sig = self.library_sig();
-                        let _ = std::fs::write(Self::sig_path(), sig);
-                        self.lib.message = "照合データを作りました。エンジンを起動し直します".into();
-                        if self.args.fake {
-                            let _ = std::fs::remove_dir_all(config::data_dir().join("library.new"));
-                        } else {
-                            self.restart_engine(Some(config::data_dir().join("library.new")));
-                        }
-                        self.lib.items.retain(|_, v| v.status != "analyzing");
-                        if self.lib.items.is_empty() {
-                            // --json を知らない版:作り終えたら songs.json から読む
-                            for f in tools::library_files(&config::data_dir().join("library.new")) {
-                                self.lib.items.insert(norm(&f), LibItem { status: "done".into(), error: None });
-                            }
-                        }
+                    // 作っている間に動画が増減したか、選び直されたか、見つからなくなった。
+                    // 一覧が落ち着いたら Bg::Files が届いて作り直す(いまできた分は使い回せる)
+                    if missing || self.lib.building_sig != self.library_sig() {
+                        watch::rescan();
+                    }
+                    if missing {
+                        self.refresh_library_items();
+                        self.lib.message = "MV が見つからないので、照合データを更新しませんでした。ドライブをつなぎ直すと、自動で作り直します".into();
+                        self.error = Some((self.lib.message.clone(), Instant::now()));
+                    } else if ok {
+                        self.on_library_built();
                     } else {
                         self.lib.message = format!("照合データを作れませんでした: {message}");
                         self.error = Some((self.lib.message.clone(), Instant::now()));
@@ -1603,26 +1783,45 @@ impl App {
                 }
                 Err(e) => self.devices_state = Some(Err(e)),
             },
+            Bg::Eagle(library, r) => self.on_eagle(library, r),
+            Bg::Files(source, files) => {
+                // 選び直す前のフォルダの一覧が、遅れて届くことがある
+                if self.cfg.mv_source() == Some(source) && !self.lib.loading {
+                    self.lib.files = files;
+                    // 作っている間に届いた分は、作り終えたあとにもう一度届く
+                    if !self.lib.building {
+                        self.lib.message.clear();
+                        self.check_library();
+                    }
+                }
+            }
             Bg::Picked { purpose, paths } => {
                 let first = paths.first().cloned();
                 match purpose.as_str() {
                     "mv_dir" => {
                         if let Some(p) = first {
                             let s = p.to_string_lossy().into_owned();
-                            if s != self.cfg.mv_dir {
+                            if s != self.cfg.mv_dir || self.cfg.eagle.is_some() {
                                 self.cfg.mv_dir = s;
-                                if self.cfg.generic_dir.is_empty() {
+                                self.cfg.eagle = None;
+                                let set_generic = self.cfg.generic_dir.is_empty();
+                                if set_generic {
                                     self.cfg.generic_dir = self.cfg.mv_dir.clone();
                                 }
                                 self.cfg.save();
-                                self.refresh_library_list();
+                                watch::set(self.cfg.mv_source());
+                                self.refresh_library_list(EagleThen::Rebuild);
                                 self.refresh_counts();
                                 if self.lib.files.is_empty() {
                                     self.lib.message = "このフォルダに動画が見つかりません".into();
                                     self.error = Some((format!("このフォルダに動画が見つかりません: {}", self.cfg.mv_dir), Instant::now()));
                                 } else {
                                     self.lib.message = format!("動画が {} 本見つかりました", self.lib.files.len());
-                                    self.rebuild_library();
+                                    // 照合データがまだなければ、できたときにエンジンが起動して反映される
+                                    if set_generic && !self.engine_opts().hold {
+                                        self.notice(format!("汎用素材も同じフォルダにしました(動画 {} 本)。「適用して起動し直す」で反映します", self.generic_count));
+                                    }
+                                    self.rebuild_library(false);
                                 }
                             }
                         }
@@ -1699,6 +1898,7 @@ impl App {
             Key::Character(",") if cfg!(target_os = "macos") && modifiers.command() => Some(Msg::ToggleSettings),
             Key::Named(Named::Escape) if self.closing => Some(Msg::CloseCancel),
             Key::Named(Named::Enter) if self.closing => Some(Msg::CloseKeepEngine),
+            Key::Named(Named::Escape) if self.eagle_picker.is_some() => Some(Msg::CloseEagle),
             Key::Named(Named::Enter) if pending => Some(Msg::Confirm),
             Key::Named(Named::Escape) if pending => Some(Msg::Reject),
             Key::Named(Named::Escape) if self.clip_menu.is_some() => Some(Msg::ClipMenu(None)),

@@ -37,6 +37,8 @@ pub struct Match {
 #[serde(default)]
 pub struct Matcher {
     pub alive: bool,
+    /// 照合の側が終了した。alive が false でも、照合データを読んでいる間や入力の途切れでは false(古いエンジンにはない)
+    pub ended: bool,
     pub line_age: Option<f64>,
     pub level_db: Option<f64>,
 }
